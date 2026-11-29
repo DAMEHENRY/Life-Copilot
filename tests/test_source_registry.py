@@ -30,6 +30,7 @@ EXPECTED_ORDER = [
     "zshs-codex",
     "zshs-claude-code",
     "zshs-catpaw",
+    "zshs-antigravity",
     "claude-web",
     "chatgpt-web",
     "deepseek-web",
@@ -45,6 +46,7 @@ TIMELINE_LABELS = {
     "zshs-codex": "zshs Codex",
     "zshs-claude-code": "zshs Claude Code",
     "zshs-catpaw": "zshs CatPaw",
+    "zshs-antigravity": "zshs Antigravity",
     "claude-web": "Claude Web",
     "chatgpt-web": "ChatGPT Web",
     "deepseek-web": "DeepSeek Web",
@@ -80,7 +82,7 @@ class SourceRegistryTest(unittest.TestCase):
             self.assertIsNotNone(spec.pull, spec.name)
         self.assertEqual(
             [spec.name for spec in copilot.ZSHS_SOURCE_SPECS],
-            ["zshs-codex", "zshs-claude-code", "zshs-catpaw"],
+            ["zshs-codex", "zshs-claude-code", "zshs-catpaw", "zshs-antigravity"],
         )
         self.assertEqual(
             [spec.name for spec in copilot.WEB_SOURCE_SPECS],
@@ -111,7 +113,7 @@ class SourceRegistryTest(unittest.TestCase):
         options = copilot.SourceOptions(pull_zshs=False)
         group = copilot.pull_zshs_group(DAY, options)
         self.assertEqual(group.status, "skipped")
-        self.assertEqual(set(group.results), {"zshs-codex", "zshs-claude-code", "zshs-catpaw"})
+        self.assertEqual(set(group.results), {"zshs-codex", "zshs-claude-code", "zshs-catpaw", "zshs-antigravity"})
         with patch.object(copilot, "zshs_sync_day", side_effect=copilot.ZshsImportUnavailable("offline")), \
                 redirect_stdout(io.StringIO()):
             group = copilot.pull_zshs_group(DAY, copilot.SourceOptions(pull_zshs=True))
@@ -158,6 +160,8 @@ class WritebackGoldenTest(unittest.TestCase):
                          return_value=(self.transcripts["zshs-claude-code"], 2, 1)),
             patch.object(copilot, "export_zshs_catpaw_day_transcript",
                          return_value=(self.transcripts["zshs-catpaw"], 2, 1)),
+            patch.object(copilot, "export_zshs_antigravity_day_transcript",
+                         return_value=(self.transcripts["zshs-antigravity"], 2, 1)),
             patch.object(copilot, "export_web_chat_day_transcript",
                          side_effect=lambda provider, target: (
                              self.transcripts[copilot.WEB_CHAT_SOURCES[provider][0]], 2, 1)),
@@ -310,6 +314,7 @@ class RequiredOptionalMatrixTest(unittest.TestCase):
             patch.object(copilot, "export_zshs_codex_day_transcript", return_value=""),
             patch.object(copilot, "export_zshs_claude_code_day_transcript", return_value=("", 0, 0)),
             patch.object(copilot, "export_zshs_catpaw_day_transcript", return_value=("", 0, 0)),
+            patch.object(copilot, "export_zshs_antigravity_day_transcript", return_value=("", 0, 0)),
         ]
         for patcher in self.patchers:
             patcher.start()

@@ -68,6 +68,74 @@ class TestMergedChatCapture(unittest.TestCase):
             )
 
 
+class TestDiaryVoiceWriteback(unittest.TestCase):
+    def test_insert_into_empty_section_and_idempotent(self):
+        empty_diary = MINIMAL_DIARY.replace("手写内容。\n\n", "")
+        first = copilot.append_diary_voice_to_journal(
+            empty_diary,
+            "Today was a solid day.\n\nSecond paragraph here.",
+        )
+        self.assertIn(
+            "## 💭 Thoughts & Reflections\n\nToday was a solid day.\n\nSecond paragraph here.\n\n## 💬 From Kai",
+            first,
+        )
+        self.assertNotIn("对话转写", first)
+        second = copilot.append_diary_voice_to_journal(
+            first,
+            "Today was a solid day.\n\nSecond paragraph here.",
+        )
+        self.assertEqual(first, second)
+
+    def test_preserves_handwritten_and_places_before_chat_capture(self):
+        with_capture = copilot.upsert_chat_capture(
+            MINIMAL_DIARY,
+            date(2026, 7, 25),
+            "系统合并内容。",
+        )
+        updated = copilot.append_diary_voice_to_journal(
+            with_capture,
+            "今晚口述补充。",
+        )
+        self.assertLess(updated.index("手写内容。"), updated.index("今晚口述补充。"))
+        self.assertLess(updated.index("今晚口述补充。"), updated.index("### 对话补记"))
+        self.assertIn("系统合并内容。", updated)
+
+    def test_rejects_empty_and_copilot_analysis(self):
+        with self.assertRaisesRegex(ValueError, "empty"):
+            copilot.append_diary_voice_to_journal(MINIMAL_DIARY, "   \n")
+        with self.assertRaisesRegex(ValueError, "Copilot analysis"):
+            copilot.append_diary_voice_to_journal(
+                MINIMAL_DIARY,
+                "## 🧭 Copilot 建议\n你今天应该复盘。",
+            )
+
+    def test_cmd_creates_missing_journal_from_template(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            journal_dir = root / "journal"
+            templates = root / "templates"
+            templates.mkdir()
+            (templates / "daily-log.md").write_text(
+                MINIMAL_DIARY.replace("2026-07-25", "{{date:YYYY-MM-DD}}").replace("手写内容。\n\n", ""),
+                encoding="utf-8",
+            )
+            in_file = root / "voice.txt"
+            in_file.write_text("Dictated while wearing the eye mask.", encoding="utf-8")
+            with (
+                patch.object(copilot, "ROOT", root),
+                patch.object(copilot, "JOURNAL_DIR", journal_dir),
+                patch.object(copilot, "TEMPLATES_DIR", templates),
+            ):
+                copilot.cmd_writeback_diary_voice(
+                    SimpleNamespace(date="2026-11-24", input_file=str(in_file))
+                )
+            jp = journal_dir / "2026" / "11" / "2026-11-24.md"
+            self.assertTrue(jp.exists())
+            text = jp.read_text(encoding="utf-8")
+            self.assertIn("Dictated while wearing the eye mask.", text)
+            self.assertIn("## 💬 From Kai", text)
+
+
 class TestBedtimeRecognition(unittest.TestCase):
     def test_direct_equivalent_requests_trigger(self):
         prompts = [

@@ -3,7 +3,7 @@
 Life Copilot — lean orchestration utilities.
 
 Only structural write commands that are unsafe for the model to do freehand:
-writeback-journal, writeback-thought, writeback-chat-capture,
+writeback-journal, writeback-thought, writeback-diary-voice, writeback-chat-capture,
 writeback-daily-suggestion, writeback-life-board, stage-life-board-patch,
 clear-life-board-patch, writeback-ai-day,
 day-timeline, finalize-ai-day, refresh-ai-day, sync-web-chats, web-chats-status,
@@ -207,6 +207,10 @@ ZSHS_CATPAW_DB = os.environ.get(
     "C:/Users/zshs9/AppData/Roaming/catpaw-moon/catpaw-memory-909489.db",
 )
 ZSHS_CATPAW_CACHE_DIR = ZSHS_CACHE_DIR / "catpaw"
+ZSHS_ANTIGRAVITY_DIR = os.environ.get(
+    "LIFE_ZSHS_ANTIGRAVITY_DIR", "/home/zshs/.gemini/antigravity"
+)
+ZSHS_ANTIGRAVITY_CACHE_DIR = ZSHS_CACHE_DIR / "antigravity"
 ZSHS_UNREACHABLE_MARKER = ZSHS_CACHE_DIR / "last-unreachable"
 ZSHS_UNREACHABLE_COOLDOWN = 600
 ZSHS_DAILY_TIMEOUT = 20
@@ -716,14 +720,14 @@ def ai_trace_path_for_date(d: date, source: str) -> Path:
     sources = {
         "codex", "claude-code", "claudian", "life-claude-renderer", "openclaw",
         "antigravity", "claude-web", "chatgpt-web", "deepseek-web", "gemini-web",
-        "zshs-codex", "zshs-claude-code", "zshs-catpaw", "deepseek-harness",
+        "zshs-codex", "zshs-claude-code", "zshs-catpaw", "zshs-antigravity", "deepseek-harness",
     }
     if source not in sources:
         raise ValueError(
             f"Unsupported source: {source}. "
             "Use 'codex', 'claude-code', 'claudian', 'life-claude-renderer', 'openclaw', "
             "'antigravity', 'claude-web', 'chatgpt-web', 'deepseek-web', 'gemini-web', "
-            "'zshs-codex', 'zshs-claude-code', 'zshs-catpaw', or 'deepseek-harness'."
+            "'zshs-codex', 'zshs-claude-code', 'zshs-catpaw', 'zshs-antigravity', or 'deepseek-harness'."
         )
     return ai_conversation_dir_for_date(d) / f"{d.isoformat()}-{source}-trace.md"
 
@@ -3231,6 +3235,121 @@ def zshs_python(
     return payload.decode("utf-8", "replace")
 
 
+def zshs_wsl_python(
+    script: str,
+    *,
+    timeout: float = 120,
+    attempts: int = 1,
+) -> str:
+    """Run a Python script inside zshs Ubuntu WSL, with the script on stdin."""
+    payload = zshs_run_ssh(
+        ["wsl", "-d", "Ubuntu", "-e", "python3", "-"],
+        timeout=timeout,
+        attempts=attempts,
+        stdin_data=script.encode("utf-8"),
+    )
+    return payload.decode("utf-8", "replace")
+
+
+ZSHS_ANTIGRAVITY_READER = r'''
+import base64, io, json, os, tarfile
+from datetime import date, datetime, timedelta
+
+P = PARAMS
+start = date.fromisoformat(P["start"])
+end = date.fromisoformat(P["end"])
+root = P["root"]
+brain_dir = os.path.join(root, "brain")
+buf = io.BytesIO()
+kept_files = 0
+kept_records = 0
+
+def in_window(ts):
+    if not isinstance(ts, str) or len(ts) < 10:
+        return False
+    try:
+        d = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().date()
+    except Exception:
+        return False
+    return (start - timedelta(days=1)) <= d <= (end + timedelta(days=1))
+
+def add(tar, name, data):
+    info = tarfile.TarInfo(name)
+    info.size = len(data)
+    tar.addfile(info, io.BytesIO(data))
+
+with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+    db_path = os.path.join(root, "conversation_summaries.db")
+    if os.path.isfile(db_path):
+        with open(db_path, "rb") as handle:
+            add(tar, "conversation_summaries.db", handle.read())
+    if os.path.isdir(brain_dir):
+        for conv_id in sorted(os.listdir(brain_dir)):
+            logs_dir = os.path.join(brain_dir, conv_id, ".system_generated", "logs")
+            log_path = os.path.join(logs_dir, "transcript_full.jsonl")
+            if not os.path.isfile(log_path):
+                log_path = os.path.join(logs_dir, "transcript.jsonl")
+            if not os.path.isfile(log_path):
+                continue
+            kept = []
+            matched_date = False
+            with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    if not line.strip():
+                        continue
+                    try:
+                        step = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(step, dict):
+                        continue
+                    src = step.get("source")
+                    kind = step.get("type")
+                    ts = step.get("created_at")
+                    if src == "USER_EXPLICIT" and kind == "USER_INPUT":
+                        if in_window(ts):
+                            matched_date = True
+                        row = {
+                            "created_at": ts,
+                            "source": src,
+                            "type": kind,
+                            "content": step.get("content"),
+                        }
+                        if isinstance(step.get("media"), list):
+                            row["media"] = [
+                                {"mime_type": m.get("mime_type"), "uri": m.get("uri")}
+                                for m in step["media"]
+                                if isinstance(m, dict)
+                            ]
+                        kept.append(json.dumps(row, ensure_ascii=False))
+                    elif src == "MODEL" and kind == "PLANNER_RESPONSE":
+                        if in_window(ts):
+                            matched_date = True
+                        row = {
+                            "created_at": ts,
+                            "source": src,
+                            "type": kind,
+                            "content": step.get("content"),
+                        }
+                        if isinstance(step.get("tool_calls"), list):
+                            row["tool_calls"] = [
+                                {"name": tc.get("name")}
+                                for tc in step["tool_calls"]
+                                if isinstance(tc, dict)
+                            ]
+                        kept.append(json.dumps(row, ensure_ascii=False))
+            if matched_date and kept:
+                out_name = "brain/%s/.system_generated/logs/transcript_full.jsonl" % conv_id
+                add(tar, out_name, ("\n".join(kept) + "\n").encode("utf-8"))
+                kept_files += 1
+                kept_records += len(kept)
+
+print("KEPT %d %d" % (kept_files, kept_records))
+if kept_files:
+    print(base64.b64encode(buf.getvalue()).decode("ascii"))
+'''
+
+
 def zshs_list_codex_days(
     *,
     timeout: int = 60,
@@ -3377,6 +3496,37 @@ def zshs_visible_jsonl(data: bytes, source: str) -> bytes:
             body = clean_catpaw_text(str(row.get("text") or ""))
             if body:
                 kept.append({**{key: row.get(key) for key in ("session", "title", "ts", "role")}, "text": body})
+        elif source == "antigravity":
+            src = row.get("source")
+            kind = row.get("type")
+            if src == "USER_EXPLICIT" and kind == "USER_INPUT":
+                projected = {
+                    "created_at": row.get("created_at"),
+                    "source": src,
+                    "type": kind,
+                    "content": row.get("content"),
+                }
+                if isinstance(row.get("media"), list):
+                    projected["media"] = [
+                        {"mime_type": m.get("mime_type"), "uri": m.get("uri")}
+                        for m in row["media"]
+                        if isinstance(m, dict)
+                    ]
+                kept.append(projected)
+            elif src == "MODEL" and kind == "PLANNER_RESPONSE":
+                projected = {
+                    "created_at": row.get("created_at"),
+                    "source": src,
+                    "type": kind,
+                    "content": row.get("content"),
+                }
+                if isinstance(row.get("tool_calls"), list):
+                    projected["tool_calls"] = [
+                        {"name": tc.get("name")}
+                        for tc in row["tool_calls"]
+                        if isinstance(tc, dict)
+                    ]
+                kept.append(projected)
     if kept and metadata is not None:
         kept.insert(0, metadata)
     return b"".join((json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8") for row in kept)
@@ -3398,11 +3548,15 @@ def zshs_visible_archive(payload: bytes, source: str) -> Dict[str, bytes]:
         raw = gzip.decompress(payload)
     except (OSError, EOFError, zlib.error) as exc:
         raise ZshsImportUnavailable(f"unreadable compressed zshs archive: {exc}") from exc
-    return {
-        name: visible
-        for name, data in zshs_tar_members(raw).items()
-        if (visible := zshs_visible_jsonl(data, source))
-    }
+    result: Dict[str, bytes] = {}
+    for name, data in zshs_tar_members(raw).items():
+        if source == "antigravity" and name == "conversation_summaries.db":
+            result[name] = data
+            continue
+        visible = zshs_visible_jsonl(data, source)
+        if visible:
+            result[name] = visible
+    return result
 
 
 def zshs_extract_range(
@@ -3434,6 +3588,10 @@ def zshs_extract_range(
         root = ZSHS_CATPAW_DB
         destination = destination or ZSHS_CATPAW_CACHE_DIR
         mode = "catpaw"
+    elif source == "antigravity":
+        root = ZSHS_ANTIGRAVITY_DIR
+        destination = destination or ZSHS_ANTIGRAVITY_CACHE_DIR
+        mode = "antigravity"
     else:
         raise ValueError(f"Unsupported zshs source: {source}")
     params = {
@@ -3443,8 +3601,12 @@ def zshs_extract_range(
         "root": root,
         "db": ZSHS_CATPAW_DB if source == "catpaw" else "",
     }
-    script = "PARAMS = " + repr(params) + chr(10) + ZSHS_FILTER_READER
-    output = zshs_python(script, timeout=timeout, attempts=attempts)
+    if source == "antigravity":
+        script = "PARAMS = " + repr(params) + chr(10) + ZSHS_ANTIGRAVITY_READER
+        output = zshs_wsl_python(script, timeout=timeout, attempts=attempts)
+    else:
+        script = "PARAMS = " + repr(params) + chr(10) + ZSHS_FILTER_READER
+        output = zshs_python(script, timeout=timeout, attempts=attempts)
     lines = [line.strip() for line in output.splitlines() if line.strip()]
     header = next((line for line in lines if line.startswith("KEPT ")), "")
     # Join non-header lines: a console may wrap a multi-megabyte base64 stream.
@@ -3511,7 +3673,7 @@ def zshs_sync_day(
                 f"zshs was unreachable recently; next retry in {remaining}s"
             )
     deadline = time.monotonic() + ZSHS_DAILY_TIMEOUT
-    sources = ("codex", "claude-code", "catpaw")
+    sources = ("codex", "claude-code", "catpaw", "antigravity")
 
     def pull(source: str) -> Dict[str, object]:
         remaining = deadline - time.monotonic()
@@ -3527,7 +3689,7 @@ def zshs_sync_day(
         # Each pull uses its own cache directory. Running them together keeps
         # the daily deadline independent of the number of installed clients.
         with ThreadPoolExecutor(max_workers=len(sources)) as pool:
-            codex, claude, catpaw = pool.map(pull, sources)
+            codex, claude, catpaw, antigravity = pool.map(pull, sources)
         if time.monotonic() >= deadline:
             raise ZshsImportUnavailable(f"daily pull timed out after {ZSHS_DAILY_TIMEOUT}s")
     except (ZshsImportUnavailable, OSError) as exc:
@@ -3536,15 +3698,19 @@ def zshs_sync_day(
             raise
         raise ZshsImportUnavailable(f"zshs cache unavailable: {exc}") from exc
     zshs_clear_unreachable()
-    pulled = bool(codex["records"] or claude["records"] or catpaw["records"])
+    pulled = bool(
+        codex["records"] or claude["records"] or catpaw["records"] or antigravity["records"]
+    )
     return {
         "status": "pulled" if pulled else "empty",
         "codex_files": codex["files"],
         "claude_files": claude["files"],
         "catpaw_files": catpaw["files"],
+        "antigravity_files": antigravity["files"],
         "codex_records": codex["records"],
         "claude_records": claude["records"],
         "catpaw_records": catpaw["records"],
+        "antigravity_records": antigravity["records"],
     }
 
 
@@ -3625,6 +3791,38 @@ def export_zshs_claude_code_day_transcript(d: date, cache: Optional[Path] = None
     )
     text = re.sub(r"(?m)^### Claude Code Session ", "### zshs Claude Code Session ", text)
     return text, messages, sessions
+
+
+def export_zshs_antigravity_day_transcript(
+    d: date, cache: Optional[Path] = None
+) -> Tuple[str, int, int]:
+    root = cache or ZSHS_ANTIGRAVITY_CACHE_DIR
+    brain_dir = root / "brain"
+    if not brain_dir.is_dir():
+        return "", 0, 0
+    summaries_db = root / "conversation_summaries.db"
+    text, messages, sessions = export_antigravity_day_transcript(
+        d,
+        brain_dir=brain_dir,
+        summaries_db=summaries_db if summaries_db.is_file() else None,
+    )
+    text = re.sub(r"(?m)^### Antigravity Session ", "### zshs Antigravity Session ", text)
+    return text, messages, sessions
+
+
+def zshs_antigravity_day_source_records(
+    d: date, cache: Optional[Path] = None
+) -> List[SourceRecord]:
+    root = cache or ZSHS_ANTIGRAVITY_CACHE_DIR
+    brain_dir = root / "brain"
+    if not brain_dir.is_dir():
+        return []
+    summaries_db = root / "conversation_summaries.db"
+    return antigravity_day_source_records(
+        d,
+        brain_dir=brain_dir,
+        summaries_db=summaries_db if summaries_db.is_file() else None,
+    )
 
 
 def zshs_codex_day_source_records(d: date) -> List[SourceRecord]:
@@ -5571,6 +5769,74 @@ def append_thought_to_journal(journal_text: str, title: str, content: str) -> st
     lines.insert(i + 1, thought_block)
 
     return "".join(lines)
+
+
+def append_diary_voice_to_journal(journal_text: str, content: str) -> str:
+    """Append Henry's voice-memo diary paragraphs into Thoughts & Reflections.
+
+    Unlike ``writeback-thought`` / ``writeback-chat-capture``, this writes
+    Henry's own spoken diary directly as plain paragraphs (no AI callout),
+    preserving any existing handwritten text and placing it before any
+    generated ``### 对话补记`` capture block.
+    """
+    cleaned = content.strip()
+    if not cleaned:
+        raise ValueError("Diary voice content is empty")
+    if looks_like_copilot_analysis(cleaned):
+        raise ValueError(
+            "Input looks like Copilot analysis. Diary voice writeback may contain "
+            "only Henry's own spoken diary."
+        )
+
+    marker = "## 💭 Thoughts & Reflections"
+    marker_idx = journal_text.find(marker)
+    if marker_idx == -1:
+        raise ValueError("Section '💭 Thoughts & Reflections' not found in journal")
+
+    body_start = marker_idx + len(marker)
+    next_h2 = re.search(r"(?m)^## ", journal_text[body_start:])
+    body_end = body_start + next_h2.start() if next_h2 else len(journal_text)
+    body = journal_text[body_start:body_end]
+
+    if cleaned in body:
+        return journal_text
+
+    capture_match = re.search(
+        r"(?m)^### [^\n]*\n+(?:> [^\n]*\n)*> capture-id: "
+        + re.escape(CHAT_CAPTURE_ID_PREFIX)
+        + r"-",
+        body,
+    )
+    if capture_match:
+        before_capture = body[:capture_match.start()].strip()
+        from_capture = body[capture_match.start():].lstrip("\r\n")
+        if before_capture:
+            new_body = f"\n\n{before_capture}\n\n{cleaned}\n\n{from_capture}"
+        else:
+            new_body = f"\n\n{cleaned}\n\n{from_capture}"
+    else:
+        existing = body.strip()
+        if existing:
+            new_body = f"\n\n{existing}\n\n{cleaned}\n\n"
+        else:
+            new_body = f"\n\n{cleaned}\n\n"
+
+    tail = journal_text[body_end:]
+    if not tail:
+        new_body = new_body.rstrip("\n") + "\n"
+    return journal_text[:body_start].rstrip() + new_body + tail
+
+
+def cmd_writeback_diary_voice(args: argparse.Namespace) -> None:
+    target = parse_date_str(args.date)
+    jp = journal_path_for_date(target)
+    input_path = Path(args.input_file)
+    if not input_path.exists():
+        raise FileNotFoundError(f"Input file not found: {input_path}")
+    journal_text = read_text(jp) if jp.exists() else render_diary_from_template(target)
+    updated = append_diary_voice_to_journal(journal_text, read_text(input_path))
+    write_text(jp, updated)
+    print(str(jp))
 
 
 def cmd_writeback_thought(args: argparse.Namespace) -> None:
@@ -7681,10 +7947,11 @@ TRACE_ASSISTANTS: Dict[str, str] = {
     "zshs-codex": "Codex",
     "zshs-claude-code": "Claude",
     "zshs-catpaw": "CatPaw",
+    "zshs-antigravity": "Antigravity",
     **{source: assistant for source, assistant, _, _ in WEB_CHAT_SOURCES.values()},
 }
 TRACE_SESSION_HEADING_RE = re.compile(
-    r"^### (?P<label>zshs Codex|zshs Claude Code|zshs CatPaw|Codex|Claude Code"
+    r"^### (?P<label>zshs Codex|zshs Claude Code|zshs CatPaw|zshs Antigravity|Codex|Claude Code"
     r"|Life Claude Renderer|Claudian|Antigravity|DeepSeek Harness|Kai / \S+"
     r"|(?:Claude|ChatGPT|DeepSeek|Gemini) Web)"
     r" (?:Thread|Session|Conversation) "
@@ -8741,6 +9008,19 @@ def pull_zshs_catpaw(target: date, options: Optional[SourceOptions] = None) -> S
     )
 
 
+def pull_zshs_antigravity(
+    target: date, options: Optional[SourceOptions] = None
+) -> SourceResult:
+    transcript, messages, sessions = export_zshs_antigravity_day_transcript(target)
+    return SourceResult(
+        status="pulled" if transcript else "empty",
+        transcript=transcript,
+        message_count=messages,
+        session_count=sessions,
+        _records_loader=lambda: zshs_antigravity_day_source_records(target),
+    )
+
+
 def pull_zshs_group(target: date, options: SourceOptions) -> SourceGroupResult:
     """Pull the optional internship host once for all three zshs sources."""
     members = ZSHS_SOURCE_SPECS
@@ -8882,6 +9162,17 @@ SOURCES: Tuple[SourceSpec, ...] = (
         preview_label="zshs CatPaw",
         preview_empty="(not cached for this date)",
         records=zshs_catpaw_day_source_records,
+    ),
+    SourceSpec(
+        "zshs-antigravity", "Antigravity", "zshs Antigravity Session", "zshs Antigravity Trace",
+        "Antigravity conversations on the internship host (zshs WSL).",
+        pull=pull_zshs_antigravity,
+        frontmatter=("host: zshs",),
+        group="zshs",
+        preview_kind="cache",
+        preview_label="zshs Antigravity",
+        preview_empty="(not cached for this date)",
+        records=zshs_antigravity_day_source_records,
     ),
     *(web_chat_source_spec(provider) for provider in WEB_CHAT_SOURCES),
 )
@@ -9633,6 +9924,7 @@ def writeback_ai_day(
         "zshs_codex_trace": written_trace("zshs-codex"),
         "zshs_claude_code_trace": written_trace("zshs-claude-code"),
         "zshs_catpaw_trace": written_trace("zshs-catpaw"),
+        "zshs_antigravity_trace": written_trace("zshs-antigravity"),
         "claude_web_trace": written_trace("claude-web"),
         "chatgpt_web_trace": written_trace("chatgpt-web"),
         "deepseek_web_trace": written_trace("deepseek-web"),
@@ -10914,6 +11206,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--title", required=True)
     s.add_argument("--input-file", required=True)
     s.set_defaults(func=cmd_writeback_thought)
+
+    s = sub.add_parser(
+        "writeback-diary-voice",
+        help="Write Henry's transcribed voice-memo diary directly into Thoughts & Reflections.",
+    )
+    s.add_argument("--date", required=True)
+    s.add_argument("--input-file", required=True)
+    s.set_defaults(func=cmd_writeback_diary_voice)
 
     s = sub.add_parser("writeback-chat-capture")
     s.add_argument("--date", required=True)

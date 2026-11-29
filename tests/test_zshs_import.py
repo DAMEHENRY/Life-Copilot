@@ -89,6 +89,7 @@ class ZshsCacheTest(unittest.TestCase):
             patch.object(copilot, "ZSHS_CODEX_CACHE_DIR", self.cache / "codex" / "sessions"),
             patch.object(copilot, "ZSHS_CLAUDE_CACHE_DIR", self.cache / "claude-code" / "projects"),
             patch.object(copilot, "ZSHS_CATPAW_CACHE_DIR", self.cache / "catpaw"),
+            patch.object(copilot, "ZSHS_ANTIGRAVITY_CACHE_DIR", self.cache / "antigravity"),
             patch.object(copilot, "ZSHS_CATPAW_DB", "C:/Users/zshs9/catpaw.db"),
             patch.object(copilot, "ZSHS_UNREACHABLE_MARKER", self.cache / "last-unreachable"),
         ]
@@ -134,6 +135,33 @@ class ZshsCacheTest(unittest.TestCase):
         self.assertIn("[11/17/26 10:00 AM] Henry: CatPaw 的问题", text)
         self.assertIn("[11/17/26 10:01 AM] CatPaw: CatPaw 的回答", text)
         records = copilot.zshs_catpaw_day_source_records(DAY)
+        self.assertEqual([record[2] for record in records], ["user", "assistant"])
+
+    def test_antigravity_day_transcript_and_records(self) -> None:
+        conv_id = "05472003-109f-4e75-8e1d-6acba0f49b5a"
+        write_jsonl(
+            copilot.ZSHS_ANTIGRAVITY_CACHE_DIR / "brain" / conv_id / ".system_generated" / "logs" / "transcript_full.jsonl",
+            [
+                {
+                    "created_at": "2026-11-17T02:00:00Z",
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>\nWSL 里的问题\n</USER_REQUEST>",
+                },
+                {
+                    "created_at": "2026-11-17T02:01:00Z",
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "content": "WSL 里的回答",
+                },
+            ],
+        )
+        text, messages, sessions = copilot.export_zshs_antigravity_day_transcript(DAY)
+        self.assertEqual((messages, sessions), (2, 1))
+        self.assertIn(f"### zshs Antigravity Session {conv_id}", text)
+        self.assertIn("[11/17/26 10:00 AM] Henry: WSL 里的问题", text)
+        self.assertIn("[11/17/26 10:01 AM] Antigravity: WSL 里的回答", text)
+        records = copilot.zshs_antigravity_day_source_records(DAY)
         self.assertEqual([record[2] for record in records], ["user", "assistant"])
 
     def test_archive_refuses_parent_paths(self) -> None:
@@ -196,7 +224,7 @@ class ZshsCacheTest(unittest.TestCase):
                           side_effect=subprocess.TimeoutExpired("ssh", 15)) as ssh:
             with self.assertRaisesRegex(copilot.ZshsImportUnavailable, "timed out"):
                 copilot.zshs_sync_day(DAY)
-        self.assertLessEqual(ssh.call_count, 3)
+        self.assertLessEqual(ssh.call_count, 4)
         self.assertTrue(all(
             call.kwargs["timeout"] <= copilot.ZSHS_DAILY_TIMEOUT for call in ssh.call_args_list
         ))
@@ -302,6 +330,7 @@ class ZshsBackfillTest(unittest.TestCase):
             patch.object(copilot, "ZSHS_CODEX_CACHE_DIR", self.codex),
             patch.object(copilot, "ZSHS_CLAUDE_CACHE_DIR", self.claude),
             patch.object(copilot, "ZSHS_CATPAW_CACHE_DIR", self.cache / "catpaw"),
+            patch.object(copilot, "ZSHS_ANTIGRAVITY_CACHE_DIR", self.cache / "antigravity"),
             patch.object(copilot, "ZSHS_CATPAW_DB", "C:/Users/zshs9/catpaw.db"),
         ]
         for patcher in self.patchers:
