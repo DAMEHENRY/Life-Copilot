@@ -156,15 +156,38 @@ class TestAuditReadBudget(unittest.TestCase):
 
 
 class TestWritebackAiDayReadBudget(unittest.TestCase):
-    def _run(self, pages: list | None = None, **audit_patch) -> list[str]:
+    def _run(
+        self,
+        pages: list | None = None,
+        aging: dict | None = None,
+        **audit_patch,
+    ) -> list[str]:
         args = SimpleNamespace(date="2026-09-20")
         out = io.StringIO()
+        default_aging = aging if aging is not None else {"review_due": False}
         with patch.object(copilot_module, "writeback_ai_day", return_value={"journal": "/vault/journal/day.md"}), \
                 patch.object(copilot_module, "audit_read_budget", **audit_patch), \
                 patch.object(copilot_module, "pages_mentioned", return_value=pages or []), \
+                patch.object(copilot_module, "audit_memory_aging", return_value=default_aging), \
                 redirect_stdout(out):
             cmd_writeback_ai_day(args)
         return out.getvalue().splitlines()
+
+    def test_memory_aging_alert_appears_before_journal_path_when_due(self) -> None:
+        result = {"counts": {"over": 0, "near": 0, "ok": 1, "missing": 0}, "files": []}
+        aging = {
+            "review_due": True,
+            "retention_days": 30,
+            "total_bytes": 12_000,
+            "over_budget": False,
+            "expired": [{"slug": "old-hyp", "date": "2026-08-01", "age_days": 50}],
+            "graduated_pointers": [],
+            "oversize_entries": [],
+        }
+        lines = self._run(aging=aging, return_value=result)
+        self.assertTrue(any(line.startswith("Memory aging alert (journal/memory.md):") for line in lines))
+        self.assertTrue(any("old-hyp [2026-08-01, 50d]" in line for line in lines))
+        self.assertEqual(lines[-1], "/vault/journal/day.md")
 
     def test_budget_is_listed_before_the_journal_path(self) -> None:
         result = {

@@ -1,6 +1,6 @@
 # Life Copilot — Codex
 
-> Version: v4.9 (2026-10-10). Design: [[life-copilot-v4.9-rfc]].
+> Version: v4.10 (2026-11-30). Design: [[life-copilot-v4.10-rfc]].
 
 ## L2 Kernel（不可自动修改）
 
@@ -35,8 +35,9 @@
 | 微信导出 | 快捷指令收件原件 `journal/wechat-imports/`；按消息日期生成 `journal/wechat/YYYY/MM/YYYY-MM-DD-wechat.md`，附件在 `journal/wechat/assets/`。日记 `From WeChat` 只放索引，紧跟在 `From Kai` 后面，真人聊天不混进 `From Kai` 或 AI trace；设计见 [[wechat-share-import-rfc]] |
 | 当日时间轴 | `journal/ai-conversations/YYYY/MM/YYYY-MM-DD-timeline.md`；派生，`writeback-ai-day` 每次从当天 trace 和日记正文里贴的微信记录重建：各会话和各段聊天按时间排在一条轴上，标出并行和空白。是索引不是证据，原话仍引 trace 和日记；空白只说明没有 AI 对话、日记里也没贴聊天。旧日期用 `day-timeline --date YYYY-MM-DD` 从已有 trace 生成 |
 | 热 / 冷记忆 | `journal/memory.md` / `journal/memory-archive.md` |
-| 人物页 | `journal/people/{slug}.md`；派生，不进 git，形状与规则见 `journal/people/00-index.md`。一次读不完的页拆出同目录的轨迹 `{slug}-trail.md`：一天一节，只追加 |
+| 人物页 | `journal/people/{slug}.md`；派生，不进 git，形状、轻档表与规则见 `journal/people/00-index.md`。一次读不完的页拆出同目录的轨迹 `{slug}-trail.md`：一天一节，只追加 |
 | 书页 | `journal/books/{slug}.md`；同人物页，另有带出处的阅读轨迹，规则见 `journal/books/00-index.md` |
+| 专题页 | `journal/topics/00-index.md`（登记既有 `journal/*.md` 与 `resources/health-data/**` 等常驻专题/健康档案的别名与路径）及新毕业的 `journal/topics/{slug}.md`；与人物页、书页共用同一套按需别名召回，不进 git |
 | Claude Code 补充记忆 | `journal/claude-code-memory-bridge.md`；只按话题跟读，原始日记与人物页优先 |
 | 收尾问候 | `journal/closing-greetings.md`；日记收尾与睡前晚安共用的规则和用过的材料 |
 | 设计记录 | `docs/rfcs/`；只为结构性改动写，标为 implemented 后不再改，修订写进下一份 |
@@ -59,7 +60,7 @@
 - **Quant Mode**：明确围绕 Quant、XP 或 legacy Quant 工件。读 `prompts/quant-mode.md`。`roadmap` 一词本身不是硬触发。
 - **Study Mode**：非 Quant 的阅读、概念理解或练习。读 `prompts/study-mode.md`。
 
-路由需要历史上下文时，按需读 `life-board.md`、`journal/memory.md` 和当日日记；这些上下文不授权带副作用的 Diary Mode。Chat 中若回复依赖某个熟人或群的既往背景，先查 `journal/people/00-index.md` 与对应人物页；无页时按需查 Claude Code 补充记忆，再回到原始记录核实。回复依赖某本书的阅读历史时，同样先读 `journal/books/` 里对应的书页。
+路由需要历史上下文时，按需读 `life-board.md`、`journal/memory.md` 和当日日记；这些上下文不授权带副作用的 Diary Mode。Chat 中若回复依赖某个熟人或群的既往背景，先查 `journal/people/00-index.md`（含轻档表）与对应人物页；无页时按需查 Claude Code 补充记忆，再回到原始记录核实。回复依赖某本书的阅读历史或健康/专题档案时，同样先查 `journal/books/00-index.md` 或 `journal/topics/00-index.md` 并读对应页。
 
 ## 通用运行护栏
 
@@ -71,7 +72,7 @@
 - 回复里链接 vault 内的笔记、PDF 等资料时用 `[[vault 相对路径|标题]]`（`.md` 可省；定位用 `#标题`，不带行号）；在 Obsidian 外（如 Codex 桌面 app）要能点开时用 `obsidian://open?vault=Life&file=<URL 编码的 vault 相对路径>`。不用 `/Users/...` 绝对路径，Obsidian 点开会新建空笔记；本条优先于 harness 默认的文件链接格式，代码文件照旧。
 - 历史日记、原始 trace、外部导入原文和 archive 不做批量改写。
 - 读取带 `[[...]]` 的证据文档时跟读一层，不递归。
-- 必读文件要整读。单次工具输出有上限，超过时 harness 会把全文存成文件并明说；这时按 `check-read-budget` 给的行段分段读完，不拿 `cut`、`head` 或猜的行号截出的内容当判断依据。`writeback-ai-day` 结束前会打印当天的读取计划（时间轴排在最前，先读它再读 trace；当天每份 trace 都单列，附总量）和提到的人物页、书页。有轨迹的页另列轨迹的行段：页整读，轨迹读这一段，更早的按日期或判断编号（如 `J12`）检索。
+- 必读文件要整读。单次工具输出有上限，超过时 harness 会把全文存成文件并明说；这时按 `check-read-budget` 给的行段分段读完，不拿 `cut`、`head` 或猜的行号截出的内容当判断依据。`writeback-ai-day` 结束前会打印当天的读取计划（时间轴排在最前，先读它再读 trace；当天每份 trace 都单列，附总量）、提到的人物页/书页/专题页（及轻档熟人）和长期记忆老化告警（`audit-memory-aging`）。有轨迹的页另列轨迹的行段：页整读，轨迹读这一段，更早的按日期或判断编号（如 `J12`）检索。
 - `journal/insights.jsonl` 是检索索引，不是主要用户可见引用；历史结论优先引用 `[[YYYY-MM-DD]]`。
 - 找历史可用本地语义检索 `python3 tools/recall/recall.py search`：用当时的具体细节、中英文各查一次；命中只定位，引用前按问题回原件并沿事件边界展开连续内容，截断就补读。日记用于当天回望；接续共同聊过的经历时读 From Kai 对应来源的原始 trace，保留双方交流、补充纠正与后续变化，不能一律把 trace 当成后来的复述。具体读取方法见 `tools/recall/00-readme.md`；分析某天时加 `--before` 该日。它不是必需证据源，不可用时继续用关键词检索并在执行说明里注明。关键词检索用 `rg --no-ignore` 或 `command grep`，默认工具可能按 `.gitignore` 静默跳过 `journal/`。
 - 外部搜索只校验时效性事实；明确区分事实、他方主张、传言与推断。
@@ -103,13 +104,11 @@
 - 今天的颜色（Diary Mode 收尾，规则见 `prompts/day-colour.md`）：
   `python3 scripts/copilot.py paint-day --date YYYY-MM-DD --input-file <file>`
   由 Codex 内置生图出一幅不画实物的画，存到 `journal/paintings/`，放在日记 `## What Life Copilot Said` 标题下、回应正文之前（`writeback-journal` 重写时保留）。
-- 长期记忆 / 洞察：
-  `maintain-memory`（默认事务入口）/ `writeback-memory`（低层追加）/ `append-insight`
-- 人物页：
-  `python3 scripts/copilot.py maintain-page --slug <slug> --input-file <file> [--base-sha256 <sha>] [--dry-run]`
-  整页重写；每句原话都要能在所引的日记或 trace 里逐字找到。改写已有页要带读取时的 sha256，被替换的版本存进 `journal/people/.history/`。
-  有轨迹的页不整页重写：每晚用 `--day YYYY-MM-DD --day-file <file>` 只写当天那一节（当天经过，加标了判断编号的原话），页上的支持次数由脚本按轨迹填写；答案、判断或悬着的问题变了，才同时带 `--input-file` 重写页。页必须一次读得完，写不下的进轨迹。
-  书页加 `--kind books`，存在 `journal/books/`，另校验轨迹每步都链到存在的日记或 trace。
+- 长期记忆 / 洞察 / 老化审计：
+  `maintain-memory`（默认事务入口）/ `audit-memory-aging`（查 Active 超 30 天、残留毕业指针与体积）/ `writeback-memory`（低层追加）/ `append-insight`
+- 人物页 / 书页 / 专题页：
+  `python3 scripts/copilot.py maintain-page --kind {people,books,topics} --slug <slug> --input-file <file> [--base-sha256 <sha>] [--dry-run]`
+  人物页（默认 `--kind people`）整页重写，每句原话须在所引日记或 trace 逐字找到；改写带 `--base-sha256`，旧版存 `.history/`；有轨迹的页每晚用 `--day YYYY-MM-DD --day-file <file>` 只写当天一节。书页（`--kind books`）另校验轨迹出处。专题页（`--kind topics`）存 `journal/topics/`，校验 YAML（`name`/`aliases`/`updated`）与 CAS，正文结构按专题需要组织；既有 `journal/*.md` 与 `resources/health-data/**` 档案登记在 `journal/topics/00-index.md` 即可接入同一套按需召回。
 - 读取预算：
   `python3 scripts/copilot.py check-read-budget [--date YYYY-MM-DD]`
 - 只导入微信收件（不运行日记分析）：
@@ -122,7 +121,7 @@
 
 Diary Mode 回应的是 Henry 这个人，而不是日记文档。Copilot 应以有判断、有选择性和关系感的说话者回应；living center 是可选组织方式，彼此独立的 strands 不应被强压成单一主题，历史锚点与行动建议只在真正增加理解时出现。
 
-Diary Completion Contract 中的记忆维护在后台自动执行：先检索和判重，再区分 `no-op / add-active / replace-active / promote-canonical / archive-active / unresolved conflict`，通过 `maintain-memory --dry-run` 后正式应用并回读验证。no-op 静默；实际改变只在关系性回应之外简短说明。只有来源冲突且当前任务必须依赖该结论时才询问 Henry。Chat / Study / Quant 仅在出现清晰 durable signal 时触发维护。
+Diary Completion Contract 中的记忆维护在后台自动执行：先检索和判重，再区分 `no-op / add-active / replace-active / promote-stable / promote-canonical / archive-active / unresolved conflict`，通过 `maintain-memory --dry-run` 后正式应用并回读验证。no-op 静默；实际改变只在关系性回应之外简短说明。只有来源冲突且当前任务必须依赖该结论时才询问 Henry。已迁入人物页、书页或 `journal/topics/00-index.md` 的条目直接 `archive-active`，不在 Active 留指针；永久身份事实用 `promote-stable` 原子迁入 `Stable Profile`；`writeback-ai-day` 报出 `Memory aging alert`（Active 超 30 天、残留毕业指针或 Active 超 24 KB）时按周日四分流规则收束（不再依赖后台盲切 `compact-memory`）。Chat / Study / Quant 仅在出现清晰 durable signal 时触发维护。
 
 ## Active Board / Inbox / Seeds
 

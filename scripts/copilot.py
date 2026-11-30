@@ -57,6 +57,12 @@ MEMORY_ARCHIVE_FILE = JOURNAL_DIR / "memory-archive.md"
 INSIGHTS_FILE = JOURNAL_DIR / "insights.jsonl"
 PEOPLE_DIR = JOURNAL_DIR / "people"
 BOOKS_DIR = JOURNAL_DIR / "books"
+TOPICS_DIR: Optional[Path] = None
+ACTIVE_ENTRY_SOFT_BYTES = 1_200
+ACTIVE_SECTION_ALERT_BYTES = 24_000
+MEMORY_SIZE_ALERT_BYTES = 72_000
+LIGHT_ROSTER_SHORT_INITIAL_RE = re.compile(r"^[A-Z]{2}$")
+GRADUATED_POINTER_MARKERS = ("已移到", "已从热记忆毕业", "第三次更新时移出", "热记忆仅作入口指向", "进度看项目自己的文件", "。本条不再追加")
 SYSTEM_EVOLUTION_LEDGER = JOURNAL_DIR / "system-evolution.jsonl"
 SYSTEM_EVOLUTION_CANDIDATES_DIR = JOURNAL_DIR / "system-evolution-candidates"
 ROADMAP_FILE = ROOT / "quant" / "roadmap.md"
@@ -581,6 +587,25 @@ def write_zshs_file(path: Path, data: bytes, *, replace: bool = False) -> bool:
 def write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
+
+
+def _write_text_atomic(path: Path, content: str) -> None:
+    """Write UTF-8 text via a same-directory temp file and atomic replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = os.stat(path).st_mode & 0o777 if path.exists() else None
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def parse_date_str(value: str) -> date:
@@ -6190,7 +6215,14 @@ def read_budget_paths(target: Optional[date] = None) -> List[Path]:
         if wechat.exists():
             paths.append(wechat)
         paths += [item["path"] for item in pages_mentioned(target) if "error" not in item]
-    return paths
+    deduped: List[Path] = []
+    seen: set = set()
+    for p in paths:
+        key = str(p)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(p)
+    return deduped
 
 
 def audit_read_budget(target: Optional[date] = None) -> Dict[str, object]:
@@ -6349,13 +6381,14 @@ def cmd_import_wechat(args: argparse.Namespace) -> None:
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
-# People pages (journal/people/) and book pages (journal/books/): one standing
-# answer per person or book, rewritten as a whole from the evidence. Each
-# folder's 00-index.md describes the shape. A book page also keeps a 轨迹, the
-# dated path of the reading, each step linked to the diary or trace it came from.
+# People pages (journal/people/), book pages (journal/books/), and topic pages
+# (journal/topics/ plus standing files registered in journal/topics/00-index.md):
+# unified alias-driven on-demand layer surfaced by writeback-ai-day and
+# check-read-budget --date.
 PAGE_KINDS: Dict[str, Dict[str, object]] = {
     "people": {"label": "People", "sections": ("答案", "证据", "悬着的")},
     "books": {"label": "Book", "sections": ("答案", "轨迹", "证据", "悬着的")},
+    "topics": {"label": "Topic", "sections": ()},
 }
 PAGE_LINK_RE = re.compile(r"\[\[([^\]|#]+)")
 PEOPLE_SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
@@ -6487,7 +6520,11 @@ def quote_in_source(quote: str, source_text: str) -> bool:
 def page_dir(kind: str) -> Path:
     if kind not in PAGE_KINDS:
         raise ValueError(f"page kind must be one of {', '.join(PAGE_KINDS)}: {kind!r}")
-    return PEOPLE_DIR if kind == "people" else BOOKS_DIR
+    if kind == "people":
+        return PEOPLE_DIR
+    if kind == "books":
+        return BOOKS_DIR
+    return TOPICS_DIR if TOPICS_DIR is not None else JOURNAL_DIR / "topics"
 
 
 def trail_problems(trail: str) -> List[str]:
@@ -6515,7 +6552,8 @@ def validate_people_page(text: str, kind: str = "people", trail: Optional[str] =
     page_dir(kind)
     fields, sections = split_people_page(text)
     problems: List[str] = []
-    for key in ("name", "question", "updated"):
+    required_yaml = ("name", "updated") if kind == "topics" else ("name", "question", "updated")
+    for key in required_yaml:
         if not fields.get(key):
             problems.append(f"YAML is missing {key}")
     if fields.get("updated"):
@@ -6531,6 +6569,15 @@ def validate_people_page(text: str, kind: str = "people", trail: Optional[str] =
             issue = people_alias_problem(alias)
             if issue:
                 problems.append(f"alias {alias!r} {issue}")
+    if kind == "topics":
+        lines = text.splitlines()
+        yaml_end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), 0)
+        body = "\n".join(lines[yaml_end + 1:]).strip()
+        if not body:
+            problems.append("topic page body is empty")
+        if problems:
+            raise ValueError("topic page is invalid:\n- " + "\n- ".join(problems))
+        return {"sections": len(sections), "aliases": len(aliases) if isinstance(aliases, list) else 0}
     for title in PAGE_KINDS[kind]["sections"]:  # type: ignore[union-attr]
         if title not in sections:
             problems.append(f"missing section ## {title}")
@@ -7236,8 +7283,94 @@ def people_alias_pattern(names: List[str]) -> "re.Pattern[str]":
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
+def topic_registry_entries() -> List[Dict[str, object]]:
+    """Standing topic/health files registered in journal/topics/00-index.md."""
+    index_path = page_dir("topics") / "00-index.md"
+    if not index_path.is_file():
+        return []
+    entries: List[Dict[str, object]] = []
+    for raw_line in read_text(index_path).splitlines():
+        line = raw_line.strip()
+        if not (line.startswith("|") and line.endswith("|")):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(cells) < 4:
+            continue
+        slug, name, rel_path, aliases_raw = cells[0], cells[1], cells[2], cells[3]
+        if not slug or slug.lower() == "slug" or set(slug.replace("-", "")) == set():
+            continue
+        if not PEOPLE_SLUG_RE.match(slug):
+            continue
+        rel_clean = rel_path.strip().strip("`")
+        if not rel_clean:
+            continue
+        resolved = (ROOT / rel_clean).resolve()
+        try:
+            resolved.relative_to(ROOT.resolve())
+        except ValueError:
+            entries.append({"slug": slug, "name": name or slug, "path": ROOT / rel_clean, "relpath": rel_clean, "error": "path escapes vault root"})
+            continue
+        if not resolved.is_file():
+            entries.append({"slug": slug, "name": name or slug, "path": resolved, "relpath": rel_clean, "error": f"registered file not found: {rel_clean}"})
+            continue
+        aliases = [
+            token.strip()
+            for token in re.split(r"[,，、;；]+", aliases_raw)
+            if token.strip()
+        ]
+        entries.append({
+            "slug": slug,
+            "name": name or slug,
+            "path": resolved,
+            "relpath": rel_clean,
+            "aliases": aliases,
+        })
+    return entries
+
+
+def light_people_roster_entries() -> List[Dict[str, object]]:
+    """Lightweight acquaintance rows in journal/people/00-index.md under ## 轻档."""
+    index_path = page_dir("people") / "00-index.md"
+    if not index_path.is_file():
+        return []
+    text = read_text(index_path)
+    in_section = False
+    entries: List[Dict[str, object]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("## "):
+            in_section = line.startswith("## 轻档")
+            continue
+        if not in_section or not (line.startswith("|") and line.endswith("|")):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(cells) < 2:
+            continue
+        label = cells[0]
+        if not label or "称呼" in label or set(label.replace("-", "")) == set():
+            continue
+        raw_aliases = [
+            token.strip()
+            for token in re.split(r"[/,，、（）()]+", label)
+            if token.strip()
+        ]
+        aliases = [a for a in raw_aliases if not people_alias_problem(a)]
+        case_sensitive_aliases = [
+            a for a in raw_aliases
+            if people_alias_problem(a) and LIGHT_ROSTER_SHORT_INITIAL_RE.fullmatch(a)
+        ]
+        if aliases or case_sensitive_aliases:
+            entries.append({
+                "label": label,
+                "aliases": aliases,
+                "case_sensitive_aliases": case_sensitive_aliases,
+                "path": index_path,
+            })
+    return entries
+
+
 def pages_mentioned(target: date) -> List[Dict[str, object]]:
-    """People and book pages whose name or an alias appears in Henry's own words that day."""
+    """People, book, and topic pages (plus light people roster) mentioned in Henry's own words that day."""
     pages = [
         (kind, p)
         for kind in PAGE_KINDS
@@ -7245,7 +7378,9 @@ def pages_mentioned(target: date) -> List[Dict[str, object]]:
         for p in sorted(page_dir(kind).glob("*.md"))
         if p.name != "00-index.md" and not p.stem.endswith(TRAIL_SUFFIX)
     ]
-    if not pages:
+    registered_topics = topic_registry_entries()
+    light_roster = light_people_roster_entries()
+    if not pages and not registered_topics and not light_roster:
         return []
     sources = [journal_path_for_date(target)]
     sources += day_trace_paths(target)
@@ -7254,6 +7389,8 @@ def pages_mentioned(target: date) -> List[Dict[str, object]]:
     wechat = wechat_import.read_day(ROOT, target)['messages']
     text += '\n' + '\n'.join(m['sender'] + '\n' + (m['body'].split('[Chat History]', 1)[0] if m['sender'] == TRACE_USER else '') for m in wechat)
     found: List[Dict[str, object]] = []
+    seen_topic_slugs: set = set()
+    seen_topic_paths: set = set()
     for kind, page in pages:
         try:
             fields, _ = split_people_page(read_text(page))
@@ -7263,8 +7400,53 @@ def pages_mentioned(target: date) -> List[Dict[str, object]]:
         except (KeyError, ValueError) as exc:
             found.append({"kind": kind, "slug": page.stem, "path": page, "error": str(exc) or type(exc).__name__})
             continue
+        if kind == "topics":
+            seen_topic_slugs.add(page.stem)
+            seen_topic_paths.add(str(page.resolve()))
         if mentions:
-            found.append({"kind": kind, "slug": page.stem, "path": page, "name": fields["name"], "mentions": mentions})
+            item: Dict[str, object] = {"kind": kind, "slug": page.stem, "path": page, "name": fields["name"], "mentions": mentions}
+            if kind == "topics":
+                item["relpath"] = page.relative_to(ROOT).as_posix() if page.is_relative_to(ROOT) else str(page)
+            found.append(item)
+    for entry in registered_topics:
+        slug = str(entry["slug"])
+        entry_path = Path(str(entry["path"]))
+        if slug in seen_topic_slugs or str(entry_path.resolve()) in seen_topic_paths:
+            continue
+        if "error" in entry:
+            found.append({"kind": "topics", "slug": slug, "path": entry_path, "error": entry["error"]})
+            continue
+        names = [str(entry["name"])] + [str(a) for a in entry.get("aliases") or []]  # type: ignore[union-attr]
+        names = [n for n in names if not people_alias_problem(n)]
+        mentions = len(people_alias_pattern(names).findall(text)) if names else 0
+        if mentions:
+            seen_topic_slugs.add(slug)
+            seen_topic_paths.add(str(entry_path.resolve()))
+            found.append({
+                "kind": "topics",
+                "slug": slug,
+                "path": entry_path,
+                "relpath": str(entry.get("relpath") or entry_path),
+                "name": entry["name"],
+                "mentions": mentions,
+            })
+    for entry in light_roster:
+        aliases = [str(a) for a in entry.get("aliases") or []]  # type: ignore[union-attr]
+        cs_aliases = [str(a) for a in entry.get("case_sensitive_aliases") or []]  # type: ignore[union-attr]
+        mentions = len(people_alias_pattern(aliases).findall(text)) if aliases else 0
+        if cs_aliases:
+            cs_pattern = re.compile(
+                "|".join(rf"(?<![A-Za-z0-9]){re.escape(a)}(?![A-Za-z0-9])" for a in sorted(set(cs_aliases), key=len, reverse=True))
+            )
+            mentions += len(cs_pattern.findall(text))
+        if mentions:
+            found.append({
+                "kind": "light-people",
+                "slug": "00-index",
+                "path": Path(str(entry["path"])),
+                "name": entry["label"],
+                "mentions": mentions,
+            })
     return sorted(found, key=lambda item: -int(item.get("mentions", 0)))  # type: ignore[arg-type]
 
 
@@ -7274,10 +7456,14 @@ def format_pages_mentioned(found: List[Dict[str, object]]) -> List[str]:
         of_kind = [item for item in found if item.get("kind", "people") == kind]
         readable = [item for item in of_kind if "error" not in item]
         if readable:
-            lines.append(
-                f"{spec['label']} pages mentioned today (read before the analysis): "
-                + ", ".join(f"{item['slug']} ({item['name']} ×{item['mentions']})" for item in readable)
-            )
+            if kind == "topics":
+                formatted = ", ".join(
+                    f"{item['slug']} ({item['name']} → {item.get('relpath') or item['path']} ×{item['mentions']})"
+                    for item in readable
+                )
+            else:
+                formatted = ", ".join(f"{item['slug']} ({item['name']} ×{item['mentions']})" for item in readable)
+            lines.append(f"{spec['label']} pages mentioned today (read before the analysis): {formatted}")
         for item in of_kind:
             if "error" in item:
                 lines.append(f"{spec['label']} page {item['slug']} could not be read: {item['error']}")
@@ -7289,6 +7475,12 @@ def format_pages_mentioned(found: List[Dict[str, object]]) -> List[str]:
                     f"- {item['slug']} has a trail: after the page, read {tail['path']} lines {tail['start']}-end "
                     f"(last {tail['days']} of {tail['total_days']} days, {tail['bytes']:,} bytes)"
                 )
+    light = [item for item in found if item.get("kind") == "light-people" and "error" not in item]
+    if light:
+        lines.append(
+            "Light people roster mentioned today (see journal/people/00-index.md): "
+            + ", ".join(f"{item['name']} (×{item['mentions']})" for item in light)
+        )
     return lines
 
 
@@ -10048,6 +10240,10 @@ def cmd_writeback_ai_day(args: argparse.Namespace) -> None:
         summary += format_pages_mentioned(pages_mentioned(target))
     except Exception as exc:
         summary.append(f"People pages: unavailable ({exc})")
+    try:
+        summary += format_memory_aging(audit_memory_aging(target))
+    except Exception as exc:
+        summary.append(f"Memory aging: unavailable ({exc})")
     for line in summary:
         print(line)
     print(result["journal"])
@@ -10359,6 +10555,8 @@ def _validated_memory_entry(operation: dict, target_date: str) -> str:
         raise ValueError("Automatic memory entries must be single-line")
     if not re.search(r"\[\[\d{4}-\d{2}-\d{2}\]\]", content):
         raise ValueError("Automatic memory entries require at least one dated wikilink")
+    if re.match(r"^\[\d{4}-\d{2}-\d{2}\]\s", content):
+        raise ValueError("Memory entry content must not repeat a leading [YYYY-MM-DD] header; put the slug in kind")
     return f"[{target_date}] {kind}: {content}"
 
 
@@ -10376,15 +10574,21 @@ def maintain_memory_text(
         raise ValueError("Memory maintenance manifest requires a non-empty operations list")
 
     memory_text = ensure_memory_sections(memory_text)
+    stable_section = "Stable Profile"
     active_section = "Active Hypotheses (Last 30 Days)"
     canonical_section = "Canonical Memories"
+    stable_start, stable_end = _memory_section_bounds(memory_text, stable_section)
     active_start, active_end = _memory_section_bounds(memory_text, active_section)
     canonical_start, canonical_end = _memory_section_bounds(memory_text, canonical_section)
+    stable_body = memory_text[stable_start:stable_end].strip()
     active_body = memory_text[active_start:active_end].strip()
     canonical_body = memory_text[canonical_start:canonical_end].strip()
+    stable_changed = False
+    active_changed = False
+    canonical_changed = False
     changes: List[dict] = []
 
-    allowed = {"no-op", "add-active", "replace-active", "promote-canonical", "archive-active"}
+    allowed = {"no-op", "add-active", "replace-active", "promote-stable", "promote-canonical", "archive-active"}
     for raw_operation in operations:
         if not isinstance(raw_operation, dict):
             raise ValueError("Each memory maintenance operation must be an object")
@@ -10401,6 +10605,7 @@ def maintain_memory_text(
         if action == "add-active":
             entry = _validated_memory_entry(operation, target_date)
             active_body, changed = _append_memory_entry(active_body, entry)
+            active_changed = active_changed or changed
             changes.append({"action": action, "changed": changed, "entry": entry})
             continue
 
@@ -10412,16 +10617,30 @@ def maintain_memory_text(
 
         replacement = ""
         destination_body = active_body
-        if action in {"replace-active", "promote-canonical"}:
+        destination_section = active_section
+        if action in {"replace-active", "promote-stable", "promote-canonical"}:
             replacement = _validated_memory_entry(operation, target_date)
-            destination_body = canonical_body if action == "promote-canonical" else active_body
+            if action == "promote-stable":
+                destination_body = stable_body
+                destination_section = stable_section
+            elif action == "promote-canonical":
+                destination_body = canonical_body
+                destination_section = canonical_section
+            else:
+                destination_body = active_body
+                destination_section = active_section
 
         found = _find_memory_entry_block(active_body, match_entry)
         already_applied = bool(replacement and _find_memory_entry_block(destination_body, replacement))
         if not found:
             if already_applied:
-                changes.append({"action": action, "changed": False, "entry": replacement})
-                continue
+                if _archive_contains_memory_entry(archive_text, match_entry, action):
+                    changes.append({"action": action, "changed": False, "entry": replacement})
+                    continue
+                raise ValueError(
+                    f"Memory entry conflict for {action}: target already exists in {destination_section}, "
+                    f"but original entry is missing from archive: {match_entry}"
+                )
             if action == "archive-active" and _archive_contains_memory_entry(
                 archive_text, match_entry, action
             ):
@@ -10430,6 +10649,7 @@ def maintain_memory_text(
             raise ValueError(f"Memory entry not found for {action}: {match_entry}")
 
         active_body, removed_block = _remove_memory_entry(active_body, match_entry)
+        active_changed = True
         archive_text, _ = _archive_memory_block(
             archive_text,
             removed_block,
@@ -10440,8 +10660,12 @@ def maintain_memory_text(
 
         if action == "replace-active":
             active_body, _ = _append_memory_entry(active_body, replacement)
+        elif action == "promote-stable":
+            stable_body, appended = _append_memory_entry(stable_body, replacement)
+            stable_changed = stable_changed or appended
         elif action == "promote-canonical":
-            canonical_body, _ = _append_memory_entry(canonical_body, replacement)
+            canonical_body, appended = _append_memory_entry(canonical_body, replacement)
+            canonical_changed = canonical_changed or appended
 
         changes.append({
             "action": action,
@@ -10451,8 +10675,12 @@ def maintain_memory_text(
 
     if not any(item.get("changed") for item in changes):
         return original_memory_text, original_archive_text, changes
-    memory_text = _replace_memory_section_body(memory_text, active_section, active_body)
-    memory_text = _replace_memory_section_body(memory_text, canonical_section, canonical_body)
+    if stable_changed:
+        memory_text = _replace_memory_section_body(memory_text, stable_section, stable_body)
+    if active_changed:
+        memory_text = _replace_memory_section_body(memory_text, active_section, active_body)
+    if canonical_changed:
+        memory_text = _replace_memory_section_body(memory_text, canonical_section, canonical_body)
     return memory_text, archive_text, changes
 
 
@@ -10463,7 +10691,8 @@ def cmd_maintain_memory(args: argparse.Namespace) -> None:
     manifest_path = Path(args.input_file).expanduser()
     manifest = json.loads(read_text(manifest_path))
     original_memory = read_text(MEMORY_FILE)
-    original_archive = read_text(MEMORY_ARCHIVE_FILE) if MEMORY_ARCHIVE_FILE.exists() else ""
+    archive_existed = MEMORY_ARCHIVE_FILE.exists()
+    original_archive = read_text(MEMORY_ARCHIVE_FILE) if archive_existed else ""
     updated_memory, updated_archive, changes = maintain_memory_text(
         original_memory,
         original_archive,
@@ -10479,18 +10708,25 @@ def cmd_maintain_memory(args: argparse.Namespace) -> None:
     if not args.dry_run:
         memory_changed = updated_memory != original_memory
         archive_changed = updated_archive != original_archive
+        archive_written = False
+        memory_written = False
         try:
-            if memory_changed:
-                write_text(MEMORY_FILE, updated_memory)
+            # Atomically persist deduplicable cold archive BEFORE mutating hot memory
+            # so a partial write or crash never truncates files or loses provenance.
             if archive_changed:
-                write_text(MEMORY_ARCHIVE_FILE, updated_archive)
+                _write_text_atomic(MEMORY_ARCHIVE_FILE, updated_archive)
+                archive_written = True
+            if memory_changed:
+                _write_text_atomic(MEMORY_FILE, updated_memory)
+                memory_written = True
         except Exception:
-            # Best-effort rollback keeps a failed multi-file transaction from
-            # leaving hot memory and the cold archive out of sync.
-            if memory_changed:
-                write_text(MEMORY_FILE, original_memory)
-            if archive_changed:
-                write_text(MEMORY_ARCHIVE_FILE, original_archive)
+            if memory_written:
+                _write_text_atomic(MEMORY_FILE, original_memory)
+            if archive_written:
+                if archive_existed:
+                    _write_text_atomic(MEMORY_ARCHIVE_FILE, original_archive)
+                else:
+                    MEMORY_ARCHIVE_FILE.unlink(missing_ok=True)
             raise
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
@@ -10567,91 +10803,297 @@ def cmd_export_codex_day(args: argparse.Namespace) -> None:
     print(str(out_path))
 
 
-def cmd_compact_memory(_args: argparse.Namespace) -> None:
-    """Move expired Active Hypotheses from memory.md to memory-archive.md."""
+def _validate_retention_days(days: Optional[int]) -> int:
+    value = MEMORY_RETENTION_DAYS if days is None else int(days)
+    if value < 1:
+        raise ValueError(f"--days must be at least 1, got {value}")
+    return value
+
+
+def audit_memory_aging(
+    target: Optional[date] = None,
+    retention_days: int = MEMORY_RETENTION_DAYS,
+) -> Dict[str, object]:
+    """Audit Active Hypotheses for expired (>retention_days), graduated pointers, and size."""
+    retention_days = _validate_retention_days(retention_days)
+    ref_date = target or date.today()
+    if not MEMORY_FILE.exists():
+        return {
+            "exists": False,
+            "date": ref_date.isoformat(),
+            "retention_days": retention_days,
+            "total_bytes": 0,
+            "active_bytes": 0,
+            "active_alert_bytes": ACTIVE_SECTION_ALERT_BYTES,
+            "size_alert_bytes": MEMORY_SIZE_ALERT_BYTES,
+            "active_count": 0,
+            "expired": [],
+            "graduated_pointers": [],
+            "oversize_entries": [],
+            "active_over_budget": False,
+            "over_budget": False,
+            "review_due": False,
+        }
+    text = read_text(MEMORY_FILE)
+    total_bytes = len(text.encode("utf-8"))
+    active_entries: List[Dict[str, object]] = []
+    expired: List[Dict[str, object]] = []
+    graduated_pointers: List[Dict[str, object]] = []
+    oversize_entries: List[Dict[str, object]] = []
+    active_section_lines: List[Tuple[int, str]] = []
+    in_active = False
+    for line_no, raw_line in enumerate(text.splitlines(), 1):
+        if raw_line.startswith("## Active Hypotheses"):
+            in_active = True
+            continue
+        if in_active and raw_line.startswith("## "):
+            break
+        if in_active:
+            active_section_lines.append((line_no, raw_line))
+    active_body_text = "\n".join(raw_line for _, raw_line in active_section_lines).strip()
+    active_bytes = len(active_body_text.encode("utf-8")) if active_body_text else 0
+
+    entry_header_re = re.compile(r"^[-*]\s+\[(\d{4}-\d{2}-\d{2})\]\s+([^:：]+)[:：]")
+    blocks: List[Tuple[int, str, str, List[str]]] = []
+    current_block: Optional[Tuple[int, str, str, List[str]]] = None
+    for line_no, raw_line in active_section_lines:
+        stripped = raw_line.strip()
+        m = entry_header_re.match(stripped)
+        if m:
+            if current_block is not None:
+                blocks.append(current_block)
+            current_block = (line_no, m.group(1), m.group(2).strip(), [raw_line])
+        elif re.match(r"^[-*]\s+\[\d{4}-\d{2}-\d{2}\]", stripped):
+            if current_block is not None:
+                blocks.append(current_block)
+                current_block = None
+        elif current_block is not None:
+            current_block[3].append(raw_line)
+    if current_block is not None:
+        blocks.append(current_block)
+
+    for line_no, date_str, slug, block_lines in blocks:
+        while block_lines and not block_lines[-1].strip():
+            block_lines = block_lines[:-1]
+        try:
+            entry_date = date.fromisoformat(date_str)
+        except ValueError:
+            continue
+        age_days = (ref_date - entry_date).days
+        block_text = "\n".join(block_lines)
+        entry_bytes = len(block_text.encode("utf-8"))
+        item: Dict[str, object] = {
+            "line": line_no,
+            "date": date_str,
+            "slug": slug,
+            "age_days": age_days,
+            "bytes": entry_bytes,
+        }
+        active_entries.append(item)
+        if age_days > retention_days:
+            expired.append(item)
+        if any(marker in block_text for marker in GRADUATED_POINTER_MARKERS):
+            graduated_pointers.append(item)
+        if entry_bytes > ACTIVE_ENTRY_SOFT_BYTES:
+            oversize_entries.append(item)
+    active_over_budget = active_bytes > ACTIVE_SECTION_ALERT_BYTES
+    total_over_budget = total_bytes > MEMORY_SIZE_ALERT_BYTES
+    over_budget = active_over_budget or total_over_budget
+    review_due = bool(expired or graduated_pointers or over_budget)
+    return {
+        "exists": True,
+        "date": ref_date.isoformat(),
+        "retention_days": retention_days,
+        "total_bytes": total_bytes,
+        "active_alert_bytes": ACTIVE_SECTION_ALERT_BYTES,
+        "size_alert_bytes": MEMORY_SIZE_ALERT_BYTES,
+        "active_bytes": active_bytes,
+        "active_count": len(active_entries),
+        "expired": expired,
+        "graduated_pointers": graduated_pointers,
+        "oversize_entries": oversize_entries,
+        "active_over_budget": active_over_budget,
+        "over_budget": over_budget,
+        "review_due": review_due,
+    }
+
+
+def format_memory_aging(report: Dict[str, object]) -> List[str]:
+    """Human-readable aging alert lines; empty when Active Hypotheses are clean and within budget."""
+    if not report.get("review_due"):
+        return []
+    expired = report.get("expired") or []
+    pointers = report.get("graduated_pointers") or []
+    oversize = report.get("oversize_entries") or []
+    parts: List[str] = []
+    if expired:
+        parts.append(f"{len(expired)} expired (>{report['retention_days']}d)")  # type: ignore[arg-type]
+    if pointers:
+        parts.append(f"{len(pointers)} graduated pointer(s) still in Active")  # type: ignore[arg-type]
+    active_over = bool(report.get("active_over_budget"))
+    total_bytes = int(report.get("total_bytes") or 0)  # type: ignore[arg-type]
+    active_bytes = int(report.get("active_bytes") or 0)  # type: ignore[arg-type]
+    if active_over:
+        parts.append(
+            f"Active {active_bytes:,} bytes > {ACTIVE_SECTION_ALERT_BYTES:,} budget "
+            f"(total {total_bytes:,} bytes)"
+        )
+    elif report.get("over_budget"):
+        parts.append(f"memory.md {total_bytes:,} bytes > {MEMORY_SIZE_ALERT_BYTES:,} limit")
+    if oversize:
+        parts.append(f"{len(oversize)} long entry/entries (>{ACTIVE_ENTRY_SOFT_BYTES}B)")  # type: ignore[arg-type]
+    lines = ["Memory aging alert (journal/memory.md): " + ", ".join(parts)]
+    if expired:
+        preview = ", ".join(f"{e['slug']} [{e['date']}, {e['age_days']}d]" for e in expired)  # type: ignore[union-attr]
+        lines.append(f"- expired (>{report['retention_days']}d): {preview}")
+    if pointers:
+        preview = ", ".join(f"{p['slug']} [{p['date']}]" for p in pointers)  # type: ignore[union-attr]
+        lines.append(f"- graduated pointers (archive-active once in people/books/topics): {preview}")
+    lines.append(
+        "- triage (Sunday closeout or now): archive-active / graduate to people|books|topics / "
+        "promote-stable / promote-canonical."
+    )
+    return lines
+
+
+def cmd_audit_memory_aging(args: argparse.Namespace) -> None:
+    target = parse_date_str(args.date) if args.date else None
+    report = audit_memory_aging(target, retention_days=_validate_retention_days(getattr(args, "days", None)))
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    lines = format_memory_aging(report)
+    if not lines:
+        print(
+            f"Memory aging ok (journal/memory.md): {report['active_count']} active entries "
+            f"({int(report['active_bytes']):,}B Active / {int(report['total_bytes']):,}B total), "
+            f"0 expired (>{report['retention_days']}d), 0 graduated pointers."
+        )
+        return
+    for line in lines:
+        print(line)
+
+
+def cmd_compact_memory(args: argparse.Namespace) -> None:
+    """Move expired Active Hypotheses from memory.md to memory-archive.md (manual safety CLI)."""
     if not MEMORY_FILE.exists():
         raise FileNotFoundError(f"Memory file not found: {MEMORY_FILE}")
+    days = _validate_retention_days(getattr(args, "days", None))
+    dry_run = bool(getattr(args, "dry_run", False))
+    today = date.today()
     text = ensure_memory_sections(read_text(MEMORY_FILE))
-    sections = split_markdown_sections(text)
-    cutoff = date.today() - timedelta(days=MEMORY_RETENTION_DAYS)
-    new_sections: List[Tuple[str, str]] = []
-    to_archive: List[str] = []
+    active_section = "Active Hypotheses (Last 30 Days)"
+    active_start, active_end = _memory_section_bounds(text, active_section)
+    active_body = text[active_start:active_end]
+    cutoff = today - timedelta(days=days)
+    to_archive_blocks: List[List[str]] = []
 
-    for heading, body in sections:
-        if heading == "Active Hypotheses (Last 30 Days)":
-            active: List[str] = []
-            current_entry: List[str] = []
-            is_expired = False
-            
-            for line in body.splitlines():
-                if re.match(r"^[-*]\s*\[\d{4}-\d{2}-\d{2}\]", line.strip()):
-                    if current_entry:
-                        if is_expired:
-                            to_archive.extend(current_entry)
-                        else:
-                            active.extend(current_entry)
-                    current_entry = [line]
-                    m = DATE_RE.search(line)
-                    if m:
-                        try:
-                            is_expired = date.fromisoformat(m.group(1)) < cutoff
-                        except ValueError:
-                            is_expired = False
-                    else:
-                        is_expired = False
-                else:
-                    if current_entry:
-                        current_entry.append(line)
-                    else:
-                        active.append(line)
+    def _stamp_archived(entry_lines: List[str]) -> List[str]:
+        cleaned = list(entry_lines)
+        while cleaned and not cleaned[-1].strip():
+            cleaned.pop()
+        if not cleaned:
+            return []
+        first = cleaned[0]
+        if "(Archived:" not in first:
+            first = f"{first} (Archived: [[{today.isoformat()}]]; action=compact-memory; reason=expired >{days}d)"
+        return [first, *cleaned[1:]]
 
+    active: List[str] = []
+    current_entry: List[str] = []
+    is_expired = False
+
+    for line in active_body.splitlines():
+        if re.match(r"^[-*]\s*\[\d{4}-\d{2}-\d{2}\]", line.strip()):
             if current_entry:
                 if is_expired:
-                    to_archive.extend(current_entry)
+                    stamped = _stamp_archived(current_entry)
+                    if stamped:
+                        to_archive_blocks.append(stamped)
                 else:
                     active.extend(current_entry)
-
-            new_sections.append((heading, "\n".join(active).strip()))
-        elif heading == "Legacy Stream (Pre-v2)":
-            # Legacy Stream no longer lives in hot memory; archive it first
-            for line in body.splitlines():
-                if line.strip():
-                    to_archive.append(line)
-            continue
-        elif heading == "Compressed History":
-            # Discard Compressed History completely
-            continue
+            current_entry = [line]
+            m = DATE_RE.search(line)
+            if m:
+                try:
+                    is_expired = date.fromisoformat(m.group(1)) < cutoff
+                except ValueError:
+                    is_expired = False
+            else:
+                is_expired = False
         else:
-            new_sections.append((heading, body))
+            if current_entry:
+                current_entry.append(line)
+            else:
+                active.append(line)
 
-    # Write back hot memory (without Legacy Stream)
-    out_lines: List[str] = []
-    for h, b in new_sections:
-        if h == "":
-            if b:
-                out_lines += [b, ""]
+    if current_entry:
+        if is_expired:
+            stamped = _stamp_archived(current_entry)
+            if stamped:
+                to_archive_blocks.append(stamped)
         else:
-            out_lines += [f"## {h}", b, ""]
+            active.extend(current_entry)
 
-    # Dedup
-    final: List[str] = []
-    seen: set = set()
-    for ln in "\n".join(out_lines).splitlines():
-        key = ln.strip()
-        if (key.startswith("- [") or key.startswith("* [")) and key in seen:
-            continue
-        seen.add(key)
-        final.append(ln)
+    legacy_match = re.search(r"(?m)^## Legacy Stream \(Pre-v2\)\s*$", text)
+    legacy_bounds: Optional[Tuple[int, int]] = None
+    if legacy_match:
+        legacy_body_start = legacy_match.end()
+        next_h = re.search(r"(?m)^## ", text[legacy_body_start:])
+        legacy_end = legacy_body_start + next_h.start() if next_h else len(text)
+        legacy_bounds = (legacy_match.start(), legacy_end)
+        for line in text[legacy_body_start:legacy_end].splitlines():
+            if line.strip():
+                to_archive_blocks.append([line])
 
-    write_text(MEMORY_FILE, "\n".join(final).rstrip() + "\n")
+    if dry_run:
+        print(f"compact dry-run, would archive {len(to_archive_blocks)} entries (>{days}d) to memory-archive.md")
+        for block in to_archive_blocks:
+            print(f"  {block[0][:120]}")
+        return
 
-    # Append expired entries to cold archive
-    if to_archive:
-        archive_text = read_text(MEMORY_ARCHIVE_FILE) if MEMORY_ARCHIVE_FILE.exists() else ""
-        archive_text = archive_text.rstrip() + "\n" + "\n".join(to_archive) + "\n"
-        write_text(MEMORY_ARCHIVE_FILE, archive_text)
+    if not to_archive_blocks:
+        print("compact done, archived 0 entries to memory-archive.md")
+        return
 
-    print(f"compact done, archived {len(to_archive)} entries to memory-archive.md")
+    # Surgically replace only Active (and strip migrated Legacy Stream);
+    # leave Stable Profile, Canonical Memories, Compressed History, and any other sections byte-identical.
+    updated_memory = _replace_memory_section_body(text, active_section, "\n".join(active).strip())
+    if legacy_bounds is not None:
+        lm = re.search(r"(?m)^## Legacy Stream \(Pre-v2\)\s*$", updated_memory)
+        if lm:
+            lb_start = lm.end()
+            nh = re.search(r"(?m)^## ", updated_memory[lb_start:])
+            lb_end = lb_start + nh.start() if nh else len(updated_memory)
+            prefix = updated_memory[:lm.start()].rstrip("\n")
+            suffix = updated_memory[lb_end:].lstrip("\n")
+            updated_memory = (prefix + "\n\n" + suffix if suffix else prefix) + "\n"
+
+    archive_existed = MEMORY_ARCHIVE_FILE.exists()
+    original_archive = read_text(MEMORY_ARCHIVE_FILE) if archive_existed else ""
+    archive_text = original_archive.rstrip()
+    for block in to_archive_blocks:
+        block_text = "\n".join(block).strip()
+        if block_text and block_text not in archive_text:
+            archive_text = (archive_text + "\n" + block_text) if archive_text else block_text
+    updated_archive = archive_text + "\n"
+
+    # Atomically persist deduplicable cold archive BEFORE updating hot memory.
+    archive_written = False
+    try:
+        if updated_archive != original_archive:
+            _write_text_atomic(MEMORY_ARCHIVE_FILE, updated_archive)
+            archive_written = True
+        _write_text_atomic(MEMORY_FILE, updated_memory)
+    except Exception:
+        if archive_written:
+            if archive_existed:
+                _write_text_atomic(MEMORY_ARCHIVE_FILE, original_archive)
+            else:
+                MEMORY_ARCHIVE_FILE.unlink(missing_ok=True)
+        raise
+
+    print(f"compact done, archived {len(to_archive_blocks)} entries to memory-archive.md")
 
 
 def sha256_text(content: str) -> str:
@@ -11431,7 +11873,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_maintain_memory)
 
     s = sub.add_parser("maintain-page")
-    s.add_argument("--kind", choices=list(PAGE_KINDS), default="people", help="people (journal/people/) or books (journal/books/).")
+    s.add_argument("--kind", choices=list(PAGE_KINDS), default="people", help="people (journal/people/), books (journal/books/), or topics (journal/topics/).")
     s.add_argument("--slug", required=True, help="Page file name under the kind's folder, lowercase kebab-case.")
     s.add_argument("--input-file", help="The complete rewritten page.")
     s.add_argument("--base-sha256", help="sha256 of the page as it was read; required to rewrite an existing page.")
@@ -11439,6 +11881,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--day-file", help="The day's trail section: the account, then `- **J12** note` occasions with quotes.")
     s.add_argument("--dry-run", action="store_true")
     s.set_defaults(func=cmd_maintain_page)
+
+    s = sub.add_parser("audit-memory-aging")
+    s.add_argument("--date", help="Reference date YYYY-MM-DD (defaults to today).")
+    s.add_argument("--days", type=int, default=MEMORY_RETENTION_DAYS, help="Active retention window in days (default: 30).")
+    s.add_argument("--json", action="store_true", help="Emit structured JSON report.")
+    s.set_defaults(func=cmd_audit_memory_aging)
 
     s = sub.add_parser("migrate-page-trail")
     s.add_argument("--slug", required=True, help="The people page to split into a page and a trail.")
@@ -11476,6 +11924,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_export_codex_day)
 
     s = sub.add_parser("compact-memory")
+    s.add_argument("--days", type=int, default=MEMORY_RETENTION_DAYS, help="Archive Active entries older than N days (default: 30).")
+    s.add_argument("--dry-run", action="store_true", help="Preview entries that would be archived without modifying files.")
     s.set_defaults(func=cmd_compact_memory)
 
     s = sub.add_parser("sync-roadmap-stats")

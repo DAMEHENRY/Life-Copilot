@@ -31,11 +31,11 @@ Diary Mode 是带持久化副作用的完整分析工作流，只有以下明确
 # Context & Evidence Rules
 
 **要读的文件（按顺序）：**
-0. 若目标日期日记文件已存在，先执行 `python3 scripts/copilot.py writeback-ai-day --date YYYY-MM-DD`，把当天全部 AI 对话归档为 `journal/ai-conversations/YYYY/MM/` 下的独立 trace，并在日记 `## 💬 From Kai` 保持每来源一个 wikilink 索引；覆盖哪些来源、Chrome 同步方式和 `--allow-missing-*` 何时可用，以 `AGENTS.md` 的结构化写回为准。OpenClaw/Kai（经 Tailscale SSH 只读取得的 Windows Telegram 与微信私聊）与 ChatGPT 网页对话为必需证据源，不可达或同步失败时停止分析：前者修复或重试，后者（如登录过期、人机验证）请 Henry 在 Chrome 中处理后重试；Claude、DeepSeek 与 Gemini 网页版为可选来源，同步失败只打印 warning 并注明当天对应来源可能不全，不中断分析。`zshs`（实习 Windows 主机）的 Codex / Claude Code / CatPaw（妙手）记录同样是可选来源：连接失败、20 秒日常预算用完或数据损坏时，命令只打印一行并保留已有 trace，分析开始时用一句话说明并跳过，不算失败。若日记文件不存在，说明后跳过；当天某一渠道或全部私聊、网页对话为零消息都是正常结果。
+0. 若目标日期日记文件已存在，先执行 `python3 scripts/copilot.py writeback-ai-day --date YYYY-MM-DD`，把当天全部 AI 对话归档为独立 trace 并在 `## 💬 From Kai` 保持每来源一个 wikilink 索引（来源清单、过滤与可选/必需口径以 `AGENTS.md` 为准）。OpenClaw/Kai 与 ChatGPT 网页对话为必需证据源，失败时停止分析待处理后重试；Claude、DeepSeek、Gemini 网页与 `zshs` 为可选来源，失败仅告警并注明可能不全，不中断分析。日记不存在则跳过；某渠道零消息正常。
 0.5. 先读 `writeback-ai-day` 列在最前的当日时间轴（各会话的先后、并行与空白；它是索引，原话仍引 trace），再按清单整读当天每份 trace，每份只读一次，之后核对原话用 `grep -F`，不重读；提取尚未进入日记正文的 Henry 经历、想法和澄清。排除工具过程、AI 分析及已有日记内容；若有新增内容，合并成一个输入文件并运行 `python3 scripts/copilot.py writeback-chat-capture --date YYYY-MM-DD --input-file <tmp-capture-file>`。该命令按稳定 `capture-id` 更新当日唯一系统生成块，不覆盖手写内容；若没有新内容则 no-op。
    微信原文同样整读并查看相关图片；转发保留引用层级，不重复抄入 capture。详见 `AGENTS.md`。
 1. `journal/YYYY/MM/YYYY-MM-DD.md`（目标日记）
-1.5. 当天提到的人物页（`writeback-ai-day` 会列出）：派生的累积理解，引用细节仍回原件。
+1.5. 当天提到的人物页、书页与专题页（`writeback-ai-day` 会按别名统一列出，含轻档熟人提示）：派生的累积理解，引用细节仍回原件。
 2. `journal/memory.md` 全文（长期记忆）：按 `writeback-ai-day` 打印的读取计划分段整读，Stable Profile 每次必读，不要只读 Active Hypotheses。
 3. 目标日期前后 2-3 天的日记（时间上下文）
 4. `journal/insights.jsonl`（历史模式索引层，用于找已有命名模式、refs 与验证线索）
@@ -132,9 +132,10 @@ Diary Mode 是带持久化副作用的完整分析工作流，只有以下明确
 - 只在长期沉默本身有诊断价值时提醒，不为凑栏目而提醒。
 
 **后台记忆维护（默认执行，不进正文）：**
-- 按 `AGENTS.md` 先检索 `memory.md`、`memory-archive.md` 与 `insights.jsonl` 判重，再区分 `no-op / add-active / replace-active / promote-canonical / archive-active / unresolved conflict`；用 `maintain-memory --date YYYY-MM-DD --input-file <tmp-json>`（先 `--dry-run` 再执行并回读），不用 `compact-memory`。`no-op` 静默；实际变更仅在执行说明简报。
-- 自然颗粒度可能是 0、1 或多条（一条一事实、可复用、含日期 wikilink、非纯情绪句）；多个独立信号分别记录，忠实保留多中心结构。用户明确说「记住这点」时直接维护（冲突无法解决再问）。
-- 同一 Active 条目第三次更新时不再叠加：改转人物页（家人页先请 Henry 审）或规则文件（如 `journal/closing-greetings.md`），旧版自然进 archive。
+- 按 `AGENTS.md` 判重并区分 `no-op / add-active / replace-active / promote-stable / promote-canonical / archive-active / unresolved conflict`，用 `maintain-memory --date YYYY-MM-DD --input-file <tmp-json>`（先 `--dry-run` 再执行并回读）。`no-op` 静默；实际变更仅在执行说明简报。
+- Active 条目保持精炼（核心判断 + 日期锚点 + 可复用规则，约 200–400 字、软上限 1,200 字节，不整段抄原件）；一次性事件结案即 `archive-active`；永久身份事实用 `promote-stable` 入 `Stable Profile`。
+- 同一 Active 条目第三次更新时毕业迁出：转人物页（家人等敏感页先审；低频熟人入 `people/00-index.md` 轻档）、书页或专题页（新建 `journal/topics/{slug}.md` 或登记进 `journal/topics/00-index.md`），**迁出后原 Active 条目直接 `archive-active`，不在热区留指针**。
+- **老化四分流（周日收尾或 `Memory aging alert` 触发时）**：对满 30 天或偏肥的条目四选一——① `archive-active`（默认）；② 毕业进 `people/books/topics`；③ `promote-stable`（永久身份事实；或仅对未闭环反证卷续期一次）；④ `promote-canonical`（仅限本人认同原则、跨 3+ 独立场景且写清非外推边界的模式、或已验证系统规则）。
 
 **Tomorrow Projection：**
 - 单独用 `writeback-daily-suggestion` 将目标日方向写入 `## 🧭 Daily Suggestion`（不混入 `What Life Copilot Said`；用目标日语态「今天/today」，保留 Provenance 行，不碰 `quant/roadmap.md`）。若当日偶有已填数值的 legacy quant feedback 节，可短提一句转入 Quant Mode。
@@ -147,7 +148,7 @@ Diary Mode 是带持久化副作用的完整分析工作流，只有以下明确
 0. **收尾问候**：需要收尾问候时，写回前先读 `journal/closing-greetings.md`，照其中规则拟好这一句，用完在它的台账末尾加一行。晚安放进第 1 步 input file 的最后一段；早安放进第 5 步 input file 的第一段。该节末尾已有睡前闭合写入的晚安时，重写保留它并继续放在最后。
 1. **Analysis Writeback**：将关系性回应写入 `## What Life Copilot Said`。正文只包含真正对 Henry 的回应；不包含 memory audit、维护状态、工具日志、Board/inbox 报告，也不强制包含历史锚点或微行动。必须先写临时文件，再调用 `writeback-journal`；禁止用 `writeback-thought` 写 Copilot 回应。
 1.5. **Colour of the Day**：按 `prompts/day-colour.md` 后台运行 `paint-day`。
-2. **Automatic Memory Maintenance**：在后台完成 `no-op / add / replace / promote / archive / conflict` 判断。先生成临时 JSON，运行 `maintain-memory --dry-run`，校验通过后正式执行并回读。no-op 静默；实际改变只在最终执行说明中简短报告，不进入关系性正文。当天证据碰到已有人物页的人时，在这一步一并维护那一页，做法按 `journal/people/00-index.md`：有轨迹的页写当天那一节，没有的整页重写；先 `maintain-page --dry-run` 校验，再正式写入；没有新证据就 no-op。
+2. **Automatic Memory Maintenance**：后台完成 `maintain-memory`（`--dry-run` 后执行并回读；遇周日或 `Memory aging alert` 一并做超期与残留指针分流）。当天证据碰到已有人物页、书页或专题页时一并维护：人物/书页按 `00-index.md` 用 `maintain-page`（有轨迹写 `--day`，无轨迹整页重写）；已登记专题/健康档案直接更新对应页，新专题用 `maintain-page --kind topics`；无新证据则 no-op。
 3. **Life Board Audit Gate**：运行 `audit-life-board`（查全局 7 天、单条 `active`/`waiting` 轨超 14 天、体积超 24 KB 及未审补丁）。即使返回 `no_audit_needed`，也须结合当天证据做**事件驱动检查**：有规则/截止日变更、里程碑锁版或完成、窗口过期、定位转向或直接冲突时，提最小 patch；未经 Henry 确认**绝不直接改 `life-board.md`**。
    - 有新提议时，写临时文件并运行 `stage-life-board-patch --date YYYY-MM-DD --input-file <tmp>` 存至 `journal/life-board-pending-patch.md`（已有待审补丁则合并）；确认后用 `writeback-life-board` 写回（自动清空待审），拒绝用 `clear-life-board-patch`。
    - 纪律：改 `Status` 时同步修订失效的 `Active question` / `Next artifact` / `Stop condition`，`Status` 开头标 `updated [[YYYY-MM-DD]]`；高频明细留项目文件，已 `done` 轨道与旧日志入 `journal/life-board-archive.md`，主文件控在 24 KB 内。
