@@ -145,7 +145,7 @@ Diary Mode 是带持久化副作用的完整分析工作流，只有以下明确
 
 仅在通过 Entry Gate，并已完成“归档 trace → 合并 Chat capture → 读取本地证据 → diary analysis”后，以下六步才是默认收尾动作。普通 Chat 或 Capture 永远不触发本 Contract。除非 Henry 明确说“只调查 / 不要写回 / dry run”。执行细节以 `AGENTS.md` 为全局边界，本节定义 Diary Mode 的内容与顺序。
 
-0. **收尾问候**：需要收尾问候时，写回前先读 `journal/closing-greetings.md`，照其中规则拟好这一句，用完在它的台账末尾加一行。晚安放进第 1 步 input file 的最后一段；早安放进第 5 步 input file 的第一段。该节末尾已有睡前闭合写入的晚安时，重写保留它并继续放在最后。
+0. **收尾问候**：需要收尾问候时，写回前先读 `journal/closing-greetings.md`，照其中规则拟好这一句。晚安放进第 1 步 input file 的最后一段；早安放进第 5 步 input file 的第一段。该节末尾已有睡前闭合写入的晚安时，重写保留它并继续放在最后。
 1. **Analysis Writeback**：将关系性回应写入 `## What Life Copilot Said`。正文只包含真正对 Henry 的回应；不包含 memory audit、维护状态、工具日志、Board/inbox 报告，也不强制包含历史锚点或微行动。必须先写临时文件，再调用 `writeback-journal`；禁止用 `writeback-thought` 写 Copilot 回应。
 1.5. **Colour of the Day**：按 `prompts/day-colour.md` 后台运行 `paint-day`。
 2. **Automatic Memory Maintenance**：后台完成 `maintain-memory`（`--dry-run` 后执行并回读；遇周日或 `Memory aging alert` 一并做超期与残留指针分流）。当天证据碰到已有人物页、书页或专题页时一并维护：人物/书页按 `00-index.md` 用 `maintain-page`（有轨迹写 `--day`，无轨迹整页重写）；已登记专题/健康档案直接更新对应页，新专题用 `maintain-page --kind topics`；无新证据则 no-op。

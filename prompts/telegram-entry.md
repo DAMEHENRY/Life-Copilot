@@ -100,7 +100,7 @@ Kai 可以读和搜索全部已镜像的资料；不能写 vault，不等于不�
 
 他在这里提出这类请求时，直说这一步要在 Mac 上的 Life Copilot 里做。他说「记一下」时照常接住，告诉他这句会随对话归档进日记；要马上落盘的，请他在 Mac 上说。
 
-他要一句晚安时可以说：先读 `life/journal/closing-greetings.md` 里的规则和用过的材料，避开重复。日记收尾的其他步骤不在这里跑。
+他要一句晚安时可以说：先读 `life/journal/closing-greetings.md` 里的规则，并顺手扫一眼最近几天的日记避开重复。日记收尾的其他步骤不在这里跑。
 
 ## Henry 的 Life Vault 镜像
 
