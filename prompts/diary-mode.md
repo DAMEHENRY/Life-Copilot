@@ -148,7 +148,7 @@ Diary Mode 是带持久化副作用的完整分析工作流，只有以下明确
 0. **收尾问候**：需要收尾问候时，写回前先读 `journal/closing-greetings.md`，照其中规则拟好这一句。晚安放进第 1 步 input file 的最后一段；早安放进第 5 步 input file 的第一段。该节末尾已有睡前闭合写入的晚安时，重写保留它并继续放在最后。
 1. **Analysis Writeback**：将关系性回应写入 `## What Life Copilot Said`。正文只包含真正对 Henry 的回应；不包含 memory audit、维护状态、工具日志、Board/inbox 报告，也不强制包含历史锚点或微行动。必须先写临时文件，再调用 `writeback-journal`；禁止用 `writeback-thought` 写 Copilot 回应。
 1.5. **Colour of the Day**：按 `prompts/day-colour.md` 后台运行 `paint-day`。
-2. **Automatic Memory Maintenance**：后台完成 `maintain-memory`（`--dry-run` 后执行并回读；遇周日或 `Memory aging alert` 一并做超期与残留指针分流）。当天证据碰到已有人物页、书页或专题页时一并维护：人物/书页按 `00-index.md` 用 `maintain-page`（有轨迹写 `--day`，无轨迹整页重写）；已登记专题/健康档案直接更新对应页，新专题用 `maintain-page --kind topics`；无新证据则 no-op。
+2. **Automatic Memory Maintenance**：后台完成 `maintain-memory`（`--dry-run` 后执行并回读；遇周日或 `Memory aging alert` 一并做超期与残留指针分流）。当天证据碰到已有人物页、书页或专题页时一并维护：人物/书页按 `00-index.md` 用 `maintain-page`（有轨迹写 `--day`，无轨迹整页重写）；已登记专题/健康档案直接更新对应页，新专题用 `maintain-page --kind topics`；无新证据则 no-op。若当天自然出现命中某张在跑反证卷（见 `journal/disconfirmation/00-readme.md`）口径的样本，顺手往该卷「观察记录」补一行并在执行说明报备（无命中静默）；撞见满足立卷三门槛的新大判断时，不后台自动建，只在合适时顺口询问是否立卷。
 3. **Life Board Audit Gate**：运行 `audit-life-board`（查全局 7 天、单条 `active`/`waiting` 轨超 14 天、体积超 24 KB 及未审补丁）。即使返回 `no_audit_needed`，也须结合当天证据做**事件驱动检查**：有规则/截止日变更、里程碑锁版或完成、窗口过期、定位转向或直接冲突时，提最小 patch；未经 Henry 确认**绝不直接改 `life-board.md`**。
    - 有新提议时，写临时文件并运行 `stage-life-board-patch --date YYYY-MM-DD --input-file <tmp>` 存至 `journal/life-board-pending-patch.md`（已有待审补丁则合并）；确认后用 `writeback-life-board` 写回（自动清空待审），拒绝用 `clear-life-board-patch`。
    - 纪律：改 `Status` 时同步修订失效的 `Active question` / `Next artifact` / `Stop condition`，`Status` 开头标 `updated [[YYYY-MM-DD]]`；高频明细留项目文件，已 `done` 轨道与旧日志入 `journal/life-board-archive.md`，主文件控在 24 KB 内。

@@ -40,6 +40,7 @@
 | 专题页 | `journal/topics/00-index.md`（登记既有 `journal/*.md` 与 `resources/health-data/**` 等常驻专题/健康档案的别名与路径）及新毕业的 `journal/topics/{slug}.md`；与人物页、书页共用同一套按需别名召回，不进 git |
 | Claude Code 补充记忆 | `journal/claude-code-memory-bridge.md`；只按话题跟读，原始日记与人物页优先 |
 | 收尾问候 | `journal/closing-greetings.md`；日记收尾与睡前晚安共用的规则 |
+| 反证卷 | `journal/disconfirmation/YYYY-MM-DD-{slug}.md`；少数大判断的冷冻封条，立卷三门槛、运转规则与现存索引见 `journal/disconfirmation/00-readme.md`（不进 git） |
 | 设计记录 | `docs/rfcs/`；只为结构性改动写，标为 implemented 后不再改，修订写进下一份 |
 | 洞察索引 | `journal/insights.jsonl` |
 | Active Board | `life-board.md` |
