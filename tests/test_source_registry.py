@@ -26,6 +26,7 @@ EXPECTED_ORDER = [
     "claude-code",
     "antigravity",
     "deepseek-harness",
+    "opencode",
     "openclaw",
     "zshs-codex",
     "zshs-claude-code",
@@ -42,6 +43,7 @@ TIMELINE_LABELS = {
     "claude-code": "Claude Code",
     "antigravity": "Antigravity",
     "deepseek-harness": "DeepSeek Harness",
+    "opencode": "OpenCode",
     "openclaw": "Kai / Telegram",
     "zshs-codex": "zshs Codex",
     "zshs-claude-code": "zshs Claude Code",
@@ -135,10 +137,17 @@ class WritebackGoldenTest(unittest.TestCase):
         harness = copilot.SourceResult(
             "pulled", self.transcripts["deepseek-harness"], message_count=2, session_count=1
         )
+        opencode = copilot.SourceResult(
+            "pulled", self.transcripts["opencode"], message_count=2, session_count=1
+        )
         self.patchers = [
             patch.object(copilot, "SOURCES", tuple(
                 replace(spec, pull=lambda _day, _options: harness)
-                if spec.name == "deepseek-harness" else spec for spec in copilot.SOURCES
+                if spec.name == "deepseek-harness"
+                else replace(spec, pull=lambda _day, _options: opencode)
+                if spec.name == "opencode"
+                else spec
+                for spec in copilot.SOURCES
             )),
             patch.object(copilot, "ROOT", self.root),
             patch.object(copilot, "JOURNAL_DIR", self.root / "journal"),

@@ -223,6 +223,9 @@ ZSHS_DAILY_TIMEOUT = 20
 DEEPSEEK_HARNESS_SESSIONS_DIR = Path(os.environ.get(
     "LIFE_DEEPSEEK_HARNESS_SESSIONS_DIR", str(Path.home() / ".dsh" / "sessions")
 ))
+OPENCODE_DB_PATH = Path(os.environ.get(
+    "LIFE_OPENCODE_DB_PATH", str(Path.home() / ".local" / "share" / "opencode" / "opencode.db")
+))
 # The host key was accepted under the Tailscale address, so keep that alias
 # when the machine is reached through its LAN name.
 ZSHS_SSH_OPTIONS = [
@@ -745,14 +748,16 @@ def ai_trace_path_for_date(d: date, source: str) -> Path:
     sources = {
         "codex", "claude-code", "claudian", "life-claude-renderer", "openclaw",
         "antigravity", "claude-web", "chatgpt-web", "deepseek-web", "gemini-web",
-        "zshs-codex", "zshs-claude-code", "zshs-catpaw", "zshs-antigravity", "deepseek-harness",
+        "zshs-codex", "zshs-claude-code", "zshs-catpaw", "zshs-antigravity",
+        "deepseek-harness", "opencode",
     }
     if source not in sources:
         raise ValueError(
             f"Unsupported source: {source}. "
             "Use 'codex', 'claude-code', 'claudian', 'life-claude-renderer', 'openclaw', "
             "'antigravity', 'claude-web', 'chatgpt-web', 'deepseek-web', 'gemini-web', "
-            "'zshs-codex', 'zshs-claude-code', 'zshs-catpaw', 'zshs-antigravity', or 'deepseek-harness'."
+            "'zshs-codex', 'zshs-claude-code', 'zshs-catpaw', 'zshs-antigravity', "
+            "'deepseek-harness', or 'opencode'."
         )
     return ai_conversation_dir_for_date(d) / f"{d.isoformat()}-{source}-trace.md"
 
@@ -8135,6 +8140,7 @@ TRACE_ASSISTANTS: Dict[str, str] = {
     "life-claude-renderer": "Claude",
     "antigravity": "Antigravity",
     "deepseek-harness": "DeepSeek Harness",
+    "opencode": "OpenCode",
     "openclaw": "Kai",
     "zshs-codex": "Codex",
     "zshs-claude-code": "Claude",
@@ -8144,10 +8150,10 @@ TRACE_ASSISTANTS: Dict[str, str] = {
 }
 TRACE_SESSION_HEADING_RE = re.compile(
     r"^### (?P<label>zshs Codex|zshs Claude Code|zshs CatPaw|zshs Antigravity|Codex|Claude Code"
-    r"|Life Claude Renderer|Claudian|Antigravity|DeepSeek Harness|Kai / \S+"
+    r"|Life Claude Renderer|Claudian|Antigravity|DeepSeek Harness|OpenCode|Kai / \S+"
     r"|(?:Claude|ChatGPT|DeepSeek|Gemini) Web)"
     r" (?:Thread|Session|Conversation) "
-    r"(?P<session>[0-9A-Za-z][0-9A-Za-z-]*)"
+    r"(?P<session>[0-9A-Za-z][0-9A-Za-z_-]*)"
     r"(?P<tags>(?: \[[^\]\n]+\])*)"
     r"(?: - (?P<title>.+))?$"
 )
@@ -9152,6 +9158,152 @@ def pull_deepseek_harness(target: date, options: Optional[SourceOptions] = None)
     )
 
 
+def _opencode_file_placeholders(files: object) -> List[str]:
+    if not isinstance(files, list):
+        return []
+    placeholders: List[str] = []
+    for item in files:
+        if not isinstance(item, dict):
+            continue
+        mime = str(item.get("mime") or item.get("mimeType") or "").lower()
+        name = str(item.get("filename") or item.get("name") or "").strip()
+        if mime.startswith("image/"):
+            placeholders.append(f"[Image: {name}]" if name else "[Image]")
+        elif mime.startswith("audio/"):
+            placeholders.append(f"[Audio: {name}]" if name else "[Audio]")
+        elif name:
+            placeholders.append(f"[File: {name}]")
+        else:
+            placeholders.append("[Attachment]")
+    return placeholders
+
+
+def opencode_day_sessions(
+    db_path: Path, target: date
+) -> List[Tuple[datetime, str, str, List[Tuple[datetime, str, str]]]]:
+    """Read visible user and assistant messages from OpenCode's local SQLite DB."""
+    day_start = datetime.combine(target, datetime.min.time()).astimezone()
+    day_end = datetime.combine(target + timedelta(days=1), datetime.min.time()).astimezone()
+    lo_ms = int(day_start.timestamp() * 1000)
+    hi_ms = int(day_end.timestamp() * 1000)
+    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+    try:
+        cur = conn.cursor()
+        rows = cur.execute(
+            """
+            SELECT m.session_id, s.title, m.id, m.type, m.time_created, m.data
+            FROM session_message m
+            JOIN session_v2 s ON s.id = m.session_id
+            WHERE (s.parent_id IS NULL OR s.parent_id = '')
+              AND m.type IN ('user', 'assistant')
+              AND m.time_created >= ? AND m.time_created < ?
+            ORDER BY m.time_created ASC, m.seq ASC
+            """,
+            (lo_ms, hi_ms),
+        ).fetchall()
+        if not rows:
+            return []
+        msg_ids = [row[2] for row in rows]
+        parts_by_msg: Dict[str, List[str]] = {}
+        for start in range(0, len(msg_ids), 500):
+            chunk = msg_ids[start : start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            part_rows = cur.execute(
+                f"""
+                SELECT message_id, data
+                FROM session_part
+                WHERE message_id IN ({placeholders})
+                  AND type = 'text'
+                ORDER BY ordinal ASC
+                """,
+                chunk,
+            ).fetchall()
+            for message_id, part_data in part_rows:
+                try:
+                    parsed = json.loads(part_data)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(parsed, dict) and isinstance(parsed.get("text"), str):
+                    parts_by_msg.setdefault(message_id, []).append(parsed["text"])
+    finally:
+        conn.close()
+
+    by_session: Dict[str, Tuple[str, List[Tuple[datetime, str, str]]]] = {}
+    for session_id, raw_title, msg_id, role, time_created, raw_data in rows:
+        if not isinstance(session_id, str) or not re.fullmatch(
+            r"[0-9A-Za-z][0-9A-Za-z_-]*", session_id
+        ):
+            continue
+        if not isinstance(time_created, (int, float)):
+            continue
+        stamp = datetime.fromtimestamp(time_created / 1000, tz=timezone.utc)
+        if stamp.astimezone().date() != target:
+            continue
+        try:
+            payload = json.loads(raw_data) if isinstance(raw_data, str) else {}
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+
+        if role == "user":
+            pieces: List[str] = []
+            text = payload.get("text")
+            if isinstance(text, str) and text.strip():
+                pieces.append(text)
+            elif parts_by_msg.get(msg_id):
+                pieces.extend(parts_by_msg[msg_id])
+            pieces.extend(_opencode_file_placeholders(payload.get("files")))
+            body = "\n\n".join(pieces)
+        else:
+            body = "\n\n".join(parts_by_msg.get(msg_id, []))
+
+        body = sanitize_codex_transcript_text(body).strip()
+        if not body:
+            continue
+        title = " ".join(raw_title.split()) if isinstance(raw_title, str) else ""
+        if session_id not in by_session:
+            by_session[session_id] = (title, [])
+        by_session[session_id][1].append((stamp, role, body))
+
+    sessions: List[Tuple[datetime, str, str, List[Tuple[datetime, str, str]]]] = []
+    for session_id, (title, messages) in by_session.items():
+        if messages:
+            sessions.append((messages[0][0], session_id, title, messages))
+    sessions.sort(key=lambda item: (item[0], item[1]))
+    return sessions
+
+
+def pull_opencode(target: date, options: Optional[SourceOptions] = None) -> SourceResult:
+    db_path = OPENCODE_DB_PATH
+    if not db_path.is_file():
+        return SourceResult("empty")
+    try:
+        sessions = opencode_day_sessions(db_path, target)
+    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError, OverflowError) as exc:
+        detail = " ".join(str(exc).split()) or exc.__class__.__name__
+        print(f"  warning: OpenCode skipped ({detail}); existing messages preserved")
+        return SourceResult("unavailable", detail=detail)
+    records = []
+    blocks = []
+    for _, session, title, messages in sessions:
+        heading = f"### OpenCode Session {session}" + (f" - {title}" if title else "")
+        lines = []
+        for stamp, role, body in messages:
+            ts = format_chat_timestamp(stamp.isoformat())
+            speaker = "Henry" if role == "user" else "OpenCode"
+            lines.append(f"[{ts}] {speaker}: {body}")
+            records.append((session, ts, role, trace_match_text(body)))
+        blocks.append(heading + "\n\n" + "\n\n".join(lines))
+    return SourceResult(
+        status="pulled" if blocks else "empty",
+        transcript="\n\n".join(blocks) + ("\n" if blocks else ""),
+        records=records,
+        message_count=len(records),
+        session_count=len(blocks),
+    )
+
+
 def pull_openclaw(target: date, options: Optional[SourceOptions] = None) -> SourceResult:
     options = options or SourceOptions()
     if not options.pull_openclaw:
@@ -9310,6 +9462,11 @@ SOURCES: Tuple[SourceSpec, ...] = (
         "deepseek-harness", "DeepSeek Harness", "DeepSeek Harness Session",
         "DeepSeek Harness Trace", "Local DeepSeek Harness conversations.",
         pull=pull_deepseek_harness, preview_label="DeepSeek Harness",
+    ),
+    SourceSpec(
+        "opencode", "OpenCode", "OpenCode Session",
+        "OpenCode Trace", "Local OpenCode conversations.",
+        pull=pull_opencode, preview_label="OpenCode",
     ),
     SourceSpec(
         "openclaw", "Kai", "Kai / Telegram Session",
@@ -10011,7 +10168,7 @@ def writeback_ai_day(
     ):
         raise NoAIConversations(
             "No AI conversations (Codex, Claude Code, Life Claude Renderer, Antigravity, "
-            "DeepSeek Harness, OpenClaw, zshs, or Claude/ChatGPT/DeepSeek/Gemini web) "
+            "DeepSeek Harness, OpenCode, OpenClaw, zshs, or Claude/ChatGPT/DeepSeek/Gemini web) "
             f"found for date: {target.isoformat()}",
             results,
             group_results,
@@ -10110,6 +10267,7 @@ def writeback_ai_day(
         "renderer_trace": written_trace("life-claude-renderer"),
         "antigravity_trace": written_trace("antigravity"),
         "deepseek_harness_trace": written_trace("deepseek-harness"),
+        "opencode_trace": written_trace("opencode"),
         "openclaw_trace": written_trace("openclaw"),
         "zshs_status": zshs_status,
         "zshs_detail": zshs_detail,

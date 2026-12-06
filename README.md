@@ -111,7 +111,7 @@ The most important safety rule is that different kinds of text go to different p
 | Consolidated Chat experiences / thoughts | One generated `Thoughts & Reflections` block | `writeback-chat-capture` |
 | Copilot's relational response to Henry | `What Life Copilot Said` | `writeback-journal` |
 | Target-day direction (action, boundary, permission, or no-new-task) | `Daily Suggestion` (next day's diary) | `writeback-daily-suggestion` |
-| Codex / native Claude Code / Life Claude Renderer / Antigravity / DeepSeek Harness / OpenClaw-Kai / zshs Codex, Claude Code and CatPaw / Claude, ChatGPT (incl. Health), DeepSeek, Gemini web daily traces | `journal/ai-conversations/` + diary wikilink index | `writeback-ai-day` |
+| Codex / native Claude Code / Life Claude Renderer / Antigravity / DeepSeek Harness / OpenCode / OpenClaw-Kai / zshs Codex, Claude Code and CatPaw / Claude, ChatGPT (incl. Health), DeepSeek, Gemini web daily traces | `journal/ai-conversations/` + diary wikilink index | `writeback-ai-day` |
 | The internship period's zshs sessions, kept in one corpus | `journal/ai-conversations/zshs-internship-<start>-to-<end>/` (filtered visible records, manifest with hashes and remote raw paths, index) | `backfill-zshs` |
 | Telegram / Kai raw conversation | Diary `From Kai` section | Manual paste |
 | The same traces, kept current between diary analyses | `journal/ai-conversations/` (traces and timeline only; the diary is not touched) | `refresh-ai-day`, run by the laptop's sync job |
@@ -173,6 +173,10 @@ per-day traces. Re-running a backfill only creates missing output.
 Local DeepSeek Harness conversations from `~/.dsh/sessions/` appear in their
 own `From Kai` link and timeline entries. The importer reads compressed logs
 with `zstd` and keeps visible user and assistant text.
+
+Local OpenCode conversations from `~/.local/share/opencode/opencode.db` are
+also imported as an optional source (visible user and assistant text only;
+missing or unreadable DB never blocks the archive).
 
 `writeback-ai-day` also syncs ChatGPT web conversations (including ChatGPT
 Health), and optional Claude / DeepSeek / Gemini web conversations before
