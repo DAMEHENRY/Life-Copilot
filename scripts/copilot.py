@@ -130,7 +130,7 @@ LIFE_CLAUDE_RENDERER_TEXT_ATTACHMENTS = {
     "pdf-selection": "PDF selection",
     "message-quote": "Quoted message",
 }
-OPENCLAW_SSH_HOST = os.environ.get("LIFE_OPENCLAW_SSH_HOST", "mechrevo")
+OPENCLAW_SSH_HOST = os.environ.get("LIFE_OPENCLAW_SSH_HOST", "mechrevo-wsl")
 OPENCLAW_WSL_DISTRO = os.environ.get("LIFE_OPENCLAW_WSL_DISTRO", "Ubuntu")
 OPENCLAW_WSL_USER = os.environ.get("LIFE_OPENCLAW_WSL_USER", "henry")
 OPENCLAW_SESSIONS_DIR = "/home/henry/.openclaw/agents/main/sessions"
@@ -2272,6 +2272,13 @@ class OpenClawRemoteFileMissing(OpenClawImportUnavailable):
 
 def openclaw_ssh_command(*remote_args: str) -> List[str]:
     """Build a read-only ssh command that runs ``remote_args`` inside WSL."""
+    if OPENCLAW_SSH_HOST.endswith("-wsl") or os.environ.get("LIFE_OPENCLAW_SSH_DIRECT") == "1":
+        return [
+            "ssh",
+            *OPENCLAW_SSH_OPTIONS,
+            OPENCLAW_SSH_HOST,
+            *(shlex.quote(arg) for arg in remote_args),
+        ]
     return [
         "ssh",
         *OPENCLAW_SSH_OPTIONS,
