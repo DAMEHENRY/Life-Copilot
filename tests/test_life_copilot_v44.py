@@ -471,6 +471,59 @@ class TestEvolutionGuards(EvolutionFixture):
         self.assertEqual(len(records), before + 1)
         self.assertIn("model_slug_changed", records[-1]["reasons"])
 
+    def test_effort_suffix_and_recently_audited_models_are_noop(self):
+        self.ledger.parent.mkdir(parents=True, exist_ok=True)
+        self.ledger.write_text(
+            "\n".join([
+                json.dumps({
+                    "event": "compatibility_audit",
+                    "status": "complete",
+                    "date": "2026-11-17",
+                    "model": "gemini-4-argon",
+                }),
+                json.dumps({
+                    "event": "compatibility_audit",
+                    "status": "complete",
+                    "date": "2026-11-19",
+                    "model": "gemini-4-neon",
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        before = len(copilot.read_system_evolution_ledger())
+        # Effort suffix on audited model should be no_op
+        with patch("builtins.print"):
+            copilot.cmd_audit_system_rules(SimpleNamespace(
+                date="2026-12-01",
+                model="gemini-4-neon-xhigh",
+                candidate_file=None,
+                record_noop=False,
+                json=True,
+            ))
+        # Switching back to another model audited within 90 days should also be no_op
+        with patch("builtins.print"):
+            copilot.cmd_audit_system_rules(SimpleNamespace(
+                date="2026-12-02",
+                model="gemini-4-argon-high",
+                candidate_file=None,
+                record_noop=False,
+                json=True,
+            ))
+        self.assertEqual(len(copilot.read_system_evolution_ledger()), before)
+
+        # Genuinely new model family still triggers review_due
+        with patch("builtins.print"):
+            copilot.cmd_audit_system_rules(SimpleNamespace(
+                date="2026-12-02",
+                model="claude-opus-6-high",
+                candidate_file=None,
+                record_noop=False,
+                json=True,
+            ))
+        records = copilot.read_system_evolution_ledger()
+        self.assertEqual(len(records), before + 1)
+        self.assertIn("model_slug_changed", records[-1]["reasons"])
+
     def test_complete_review_requires_all_hard_cases_and_real_trace(self):
         evidence = self.root / "review.json"
         evidence.write_text(json.dumps({
@@ -478,11 +531,12 @@ class TestEvolutionGuards(EvolutionFixture):
             "regressions": [],
             "passed_golden_cases": ["hard-a", "hard-b"],
             "recent_trace_refs": ["[[2026-07-25-codex-trace]]"],
+            "blind_comparison_ref": "resources/frameworks/sample-blind-eval.md",
         }), encoding="utf-8")
         with patch("builtins.print"):
             copilot.cmd_audit_system_rules(SimpleNamespace(
                 date="2026-07-25",
-                model="gpt-new",
+                model="gpt-new-high",
                 complete_review=True,
                 review_evidence_file=str(evidence),
                 candidate_file=None,
@@ -492,6 +546,11 @@ class TestEvolutionGuards(EvolutionFixture):
         record = copilot.read_system_evolution_ledger()[-1]
         self.assertEqual(record["event"], "compatibility_audit")
         self.assertEqual(record["status"], "complete")
+        self.assertEqual(record["model_family"], "gpt-new")
+        self.assertEqual(
+            record["blind_comparison_ref"],
+            "resources/frameworks/sample-blind-eval.md",
+        )
 
     def test_expired_probation_becomes_stable(self):
         self.ledger.parent.mkdir(parents=True, exist_ok=True)

@@ -18,10 +18,12 @@ L0/L1 自动流程也不得修改 `scripts/`、`tests/`、`evals/`、`.codex/`�
 
 1. Henry 明确指出系统设计或行为问题。
 2. 同类失败在 30 天内至少出现两次。
-3. 当前 model slug 与上次完整兼容性审核不同。
+3. 当前模型家族（剥离 `-low/-medium/-high/-xhigh` 等 effort 后缀）在过去 90 天内尚未完成过兼容性审核；在已审过的模型家族或不同 effort 档位之间切换返回 `no_op`。
 4. 距上次完整兼容性审核至少 90 天。
 
 无证据且未到兼容性审核周期时返回 `no_op`。
+
+当夜间 Diary Mode 收尾触发 `review_due` 时，只在执行说明里简短提示待审，**禁止当场在数秒内用 `--complete-review` 自证盖章**；完整兼容性审核应在独立对话中基于真实样本完成。
 
 L1 候选必须来自一次明确的系统设计要求，或至少两个不同日期的独立证据。一次纠正可以成为 L0 候选，但仍需通过全部评测。
 
@@ -56,7 +58,8 @@ L1 候选必须来自一次明确的系统设计要求，或至少两个不同�
     "target_improved": true,
     "regressions": [],
     "passed_golden_cases": ["all hard case ids"],
-    "recent_trace_refs": ["at least one trace"]
+    "recent_trace_refs": ["at least one trace"],
+    "blind_comparison_ref": "optional path to before/after response comparison"
   }
 }
 ```

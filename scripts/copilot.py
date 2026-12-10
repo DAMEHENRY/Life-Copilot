@@ -550,6 +550,19 @@ SYSTEM_EVOLUTION_REQUIRED_PHRASES: Dict[str, Tuple[str, ...]] = {
         "回滚",
     ),
 }
+MODEL_EFFORT_SUFFIX_RE = re.compile(
+    r"(?:-(?:minimal|low|medium|med|high|xhigh|max|thinking))+$",
+    re.IGNORECASE,
+)
+
+
+def normalize_model_family(model: str) -> str:
+    """Strip trailing effort/thinking-tier suffixes from a model slug."""
+    cleaned = model.strip().lower()
+    if not cleaned:
+        return ""
+    stripped = MODEL_EFFORT_SUFFIX_RE.sub("", cleaned)
+    return stripped or cleaned
 
 
 # ---------------------------------------------------------------------------
@@ -11418,6 +11431,13 @@ def validate_system_rule_candidate(
         trace_refs = evaluation.get("recent_trace_refs")
         if not isinstance(trace_refs, list) or not trace_refs:
             raise ValueError("Evaluation must include at least one recent trace")
+        blind_ref = evaluation.get("blind_comparison_ref")
+        if blind_ref is not None and (
+            not isinstance(blind_ref, str) or not blind_ref.strip()
+        ):
+            raise ValueError(
+                "blind_comparison_ref must be a non-empty string when provided"
+            )
 
     return candidate, target, proposed
 
@@ -11471,12 +11491,22 @@ def cmd_audit_system_rules(args: argparse.Namespace) -> None:
         traces = evidence.get("recent_trace_refs")
         if not isinstance(traces, list) or not traces:
             raise ValueError("Compatibility review needs at least one recent trace")
+        blind_ref = evidence.get("blind_comparison_ref")
+        if blind_ref is not None and (
+            not isinstance(blind_ref, str) or not blind_ref.strip()
+        ):
+            raise ValueError(
+                "blind_comparison_ref must be a non-empty string when provided"
+            )
         result = {
             "status": "complete",
             "model": model,
+            "model_family": normalize_model_family(model),
             "passed_golden_cases": sorted(passed),
             "recent_trace_refs": traces,
         }
+        if blind_ref is not None:
+            result["blind_comparison_ref"] = blind_ref.strip()
         append_system_evolution_event({
             "event": "compatibility_audit",
             "date": target.isoformat(),
@@ -11506,6 +11536,7 @@ def cmd_audit_system_rules(args: argparse.Namespace) -> None:
         ]
         last = reviews[-1] if reviews else None
         reasons: List[str] = []
+        current_family = normalize_model_family(model)
         if last is None:
             reasons.append("no_previous_compatibility_audit")
         else:
@@ -11515,9 +11546,21 @@ def cmd_audit_system_rules(args: argparse.Namespace) -> None:
                     reasons.append("ninety_day_review_due")
             except ValueError:
                 reasons.append("invalid_previous_audit_date")
-            previous_model = str(last.get("model") or "")
-            if model and previous_model and model != previous_model:
-                reasons.append("model_slug_changed")
+            if current_family:
+                recent_families = set()
+                for rec in reviews:
+                    try:
+                        rec_date = parse_date_str(str(rec.get("date")))
+                    except ValueError:
+                        continue
+                    if (target - rec_date).days < SYSTEM_EVOLUTION_REVIEW_DAYS:
+                        rec_family = normalize_model_family(
+                            str(rec.get("model_family") or rec.get("model") or "")
+                        )
+                        if rec_family:
+                            recent_families.add(rec_family)
+                if recent_families and current_family not in recent_families:
+                    reasons.append("model_slug_changed")
         probation: List[dict] = []
         for candidate_id, state in latest_candidate_states(records).items():
             if state.get("status") != "probation":
