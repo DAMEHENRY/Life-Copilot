@@ -12,8 +12,6 @@
 ## 🧭 Tomorrow Projection Input
 - **Tomorrow anchor**:
 - **Context / track**:
-- **Known limits**:
-- **Do-not-expand**:
 
 ## 🏃‍♂️ Habits (Optional)
 - [ ] Sports: 
