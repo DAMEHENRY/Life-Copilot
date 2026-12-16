@@ -58,6 +58,26 @@ INSIGHTS_FILE = JOURNAL_DIR / "insights.jsonl"
 PEOPLE_DIR = JOURNAL_DIR / "people"
 BOOKS_DIR = JOURNAL_DIR / "books"
 TOPICS_DIR: Optional[Path] = None
+DISCONFIRMATION_DIR: Optional[Path] = None
+CANONICAL_REVIEW_STATE_FILE: Optional[Path] = None
+CANONICAL_REVIEW_PENDING_FILE: Optional[Path] = None
+CANONICAL_REVIEW_SCHEMA_VERSION = "1.0"
+CANONICAL_REVIEW_OUTCOMES = ("no_changes", "updated", "staged_pending")
+CANONICAL_PENDING_ACTIONS = (
+    "supplement-canonical",
+    "revise-canonical",
+    "narrow-canonical",
+    "downgrade-canonical",
+    "retract-canonical",
+    "resolve-conflict",
+)
+CANONICAL_REVIEW_MAX_RECENT_RUNS = 24
+CANONICAL_ISO_DATE_RE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
+CANONICAL_PENDING_PROPOSED_RE = re.compile(r"^>\s*Proposed:\s*\[\[(\d{4}-\d{2}-\d{2})\]\]\s*$", re.MULTILINE)
+CANONICAL_PENDING_BASE_SHA_RE = re.compile(
+    r"^>\s*Base\s+(?:canonical|memory)\s+SHA-256:\s*`?([0-9a-fA-F]{64})`?\s*$",
+    re.MULTILINE,
+)
 ACTIVE_ENTRY_SOFT_BYTES = 1_200
 ACTIVE_SECTION_ALERT_BYTES = 24_000
 MEMORY_SIZE_ALERT_BYTES = 72_000
@@ -11152,6 +11172,1407 @@ def cmd_audit_memory_aging(args: argparse.Namespace) -> None:
         print(line)
 
 
+# ---------------------------------------------------------------------------
+# Lightweight Canonical Memory Weekly / Monthly Review
+# ---------------------------------------------------------------------------
+
+
+def canonical_review_state_path() -> Path:
+    return (
+        CANONICAL_REVIEW_STATE_FILE
+        if CANONICAL_REVIEW_STATE_FILE is not None
+        else JOURNAL_DIR / "canonical-review-state.json"
+    )
+
+
+def canonical_review_pending_path() -> Path:
+    return (
+        CANONICAL_REVIEW_PENDING_FILE
+        if CANONICAL_REVIEW_PENDING_FILE is not None
+        else JOURNAL_DIR / "canonical-review-pending.md"
+    )
+
+
+def disconfirmation_dir() -> Path:
+    return (
+        DISCONFIRMATION_DIR
+        if DISCONFIRMATION_DIR is not None
+        else JOURNAL_DIR / "disconfirmation"
+    )
+
+
+def canonical_section_sha256(memory_text: str) -> str:
+    """Hash only the ## Canonical Memories section so daily Active edits do not cause false staleness."""
+    try:
+        start, end = _memory_section_bounds(memory_text, "Canonical Memories")
+        body = memory_text[start:end].strip()
+    except ValueError:
+        body = ""
+    return sha256_text(body)
+
+
+def _sundays_between(after_date: date, up_to_date: date) -> List[date]:
+    """Return all Sundays strictly after *after_date* and on or before *up_to_date*."""
+    if up_to_date <= after_date:
+        return []
+    days_until_next_sunday = (6 - after_date.weekday()) % 7
+    if days_until_next_sunday == 0:
+        days_until_next_sunday = 7
+    cursor = after_date + timedelta(days=days_until_next_sunday)
+    sundays: List[date] = []
+    while cursor <= up_to_date:
+        sundays.append(cursor)
+        cursor += timedelta(days=7)
+    return sundays
+
+
+def _default_canonical_review_state() -> Dict[str, object]:
+    return {
+        "schema_version": CANONICAL_REVIEW_SCHEMA_VERSION,
+        "last_completed_date": None,
+        "last_completed_mode": None,
+        "last_completed_month": None,
+        "last_outcome": None,
+        "incomplete_run": None,
+        "recent_runs": [],
+    }
+
+
+def load_canonical_review_state() -> Dict[str, object]:
+    """Load private Canonical review state without fabricating historical completion."""
+    path = canonical_review_state_path()
+    if not path.exists():
+        return _default_canonical_review_state()
+    try:
+        raw = json.loads(read_text(path))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid canonical review state JSON ({path}): {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Canonical review state must be a JSON object: {path}")
+    state = _default_canonical_review_state()
+    state.update(raw)
+    if not isinstance(state.get("recent_runs"), list):
+        state["recent_runs"] = []
+    if state.get("incomplete_run") is not None and not isinstance(state.get("incomplete_run"), dict):
+        raise ValueError(f"Invalid incomplete_run in canonical review state: {path}")
+    return state
+
+
+def save_canonical_review_state(state: Dict[str, object]) -> Path:
+    path = canonical_review_state_path()
+    payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+    _write_text_atomic(path, payload)
+    return path
+
+
+def evaluate_canonical_review_schedule(
+    target: date,
+    state: Dict[str, object],
+) -> Dict[str, object]:
+    """Determine whether weekly/monthly Canonical review is due on *target*."""
+    last_raw = state.get("last_completed_date")
+    last_completed = parse_date_str(str(last_raw)) if last_raw else None
+    last_completed_month = str(state.get("last_completed_month") or "").strip() or None
+    incomplete_run = state.get("incomplete_run")
+    if not isinstance(incomplete_run, dict):
+        incomplete_run = None
+    elif incomplete_run.get("date"):
+        try:
+            if parse_date_str(str(incomplete_run["date"])) > target:
+                incomplete_run = None
+        except ValueError:
+            pass
+
+    target_month = target.strftime("%Y-%m")
+    is_sunday = target.weekday() == 6
+
+    base: Dict[str, object] = {
+        "date": target.isoformat(),
+        "is_sunday": is_sunday,
+        "last_completed_date": last_completed.isoformat() if last_completed else None,
+        "last_completed_mode": state.get("last_completed_mode"),
+        "last_completed_month": last_completed_month,
+        "last_outcome": state.get("last_outcome"),
+        "incomplete_run": incomplete_run,
+        "first_enablement": last_completed is None,
+        "missed_sundays": [],
+        "window_start": None,
+        "window_end": None,
+        "due": False,
+        "mode": "none",
+        "status": "not_due",
+        "reasons": [],
+    }
+
+    if last_completed is not None and target <= last_completed:
+        base["status"] = "already_completed_today" if target == last_completed else "already_covered"
+        return base
+
+    if incomplete_run is not None:
+        reasons = ["incomplete_previous_review"]
+        if is_sunday:
+            reasons.append("sunday_weekly")
+        missed: List[str] = []
+        if last_completed is not None:
+            missed = [s.isoformat() for s in _sundays_between(last_completed, target) if s < target]
+            if missed:
+                reasons.append("missed_sunday_catchup")
+        prev_mode = str(incomplete_run.get("mode") or "").strip()
+        if prev_mode == "monthly" or last_completed_month != target_month:
+            mode = "monthly"
+            if last_completed_month != target_month:
+                reasons.append("first_weekly_in_month")
+        else:
+            mode = "weekly"
+        prev_start_raw = incomplete_run.get("window_start")
+        window_start: Optional[date] = None
+        if prev_start_raw:
+            try:
+                parsed_start = parse_date_str(str(prev_start_raw))
+                if parsed_start <= target:
+                    window_start = parsed_start
+            except ValueError:
+                window_start = None
+        if window_start is None:
+            window_start = (
+                last_completed + timedelta(days=1)
+                if last_completed is not None
+                else target - timedelta(days=6)
+            )
+        base.update({
+            "due": True,
+            "mode": mode,
+            "status": "review_due",
+            "reasons": reasons,
+            "missed_sundays": missed,
+            "window_start": window_start.isoformat(),
+            "window_end": target.isoformat(),
+        })
+        return base
+
+    if last_completed is None:
+        if not is_sunday:
+            base["status"] = "first_enablement_awaiting_sunday"
+            return base
+        base.update({
+            "due": True,
+            "mode": "monthly",
+            "status": "review_due",
+            "reasons": ["sunday_weekly", "first_weekly_in_month", "first_enablement"],
+            "window_start": (target - timedelta(days=6)).isoformat(),
+            "window_end": target.isoformat(),
+        })
+        return base
+
+    missed = [s.isoformat() for s in _sundays_between(last_completed, target) if s < target]
+    if not is_sunday and not missed:
+        base["status"] = "not_due"
+        return base
+
+    reasons = []
+    if is_sunday:
+        reasons.append("sunday_weekly")
+    if missed:
+        reasons.append("missed_sunday_catchup")
+    if last_completed_month != target_month:
+        mode = "monthly"
+        reasons.append("first_weekly_in_month")
+    else:
+        mode = "weekly"
+    base.update({
+        "due": True,
+        "mode": mode,
+        "status": "review_due",
+        "reasons": reasons,
+        "missed_sundays": missed,
+        "window_start": (last_completed + timedelta(days=1)).isoformat(),
+        "window_end": target.isoformat(),
+    })
+    return base
+
+
+def _extract_iso_dates_in_range(text: str, start: date, end: date) -> List[str]:
+    found: set[str] = set()
+    for match in CANONICAL_ISO_DATE_RE.findall(text):
+        try:
+            parsed = date.fromisoformat(match)
+        except ValueError:
+            continue
+        if start <= parsed <= end:
+            found.add(match)
+    return sorted(found)
+
+
+def _resolve_canonical_wikilink(target: str) -> Optional[Path]:
+    """Resolve a wikilink target inside the vault without false positives on valid link styles."""
+    clean = target.split("|", 1)[0].split("#", 1)[0].strip()
+    if not clean:
+        return None
+    root_resolved = ROOT.resolve()
+
+    def _safe_file(candidate: Path) -> Optional[Path]:
+        try:
+            resolved = candidate.resolve()
+            resolved.relative_to(root_resolved)
+        except (ValueError, OSError):
+            return None
+        return resolved if resolved.is_file() else None
+
+    if PEOPLE_EVIDENCE_LINK_RE.match(clean):
+        return _safe_file(people_evidence_source(clean))
+
+    if "/" in clean:
+        for candidate in (ROOT / clean, ROOT / f"{clean}.md"):
+            hit = _safe_file(candidate)
+            if hit is not None:
+                return hit
+        return None
+
+    for candidate in (
+        disconfirmation_dir() / f"{clean}.md",
+        page_dir("topics") / f"{clean}.md",
+        page_dir("people") / f"{clean}.md",
+        page_dir("books") / f"{clean}.md",
+        JOURNAL_DIR / f"{clean}.md",
+        ROOT / f"{clean}.md",
+        ROOT / clean,
+    ):
+        hit = _safe_file(candidate)
+        if hit is not None:
+            return hit
+    return None
+
+
+def parse_canonical_entries(memory_text: str) -> List[Dict[str, object]]:
+    """Parse entries under ## Canonical Memories with line numbers and link metadata."""
+    entries: List[Dict[str, object]] = []
+    in_canonical = False
+    section_lines: List[Tuple[int, str]] = []
+    for line_no, raw_line in enumerate(memory_text.splitlines(), 1):
+        if raw_line.startswith("## Canonical Memories"):
+            in_canonical = True
+            continue
+        if in_canonical and raw_line.startswith("## "):
+            break
+        if in_canonical:
+            section_lines.append((line_no, raw_line))
+
+    blocks: List[Tuple[int, List[str]]] = []
+    current: Optional[Tuple[int, List[str]]] = None
+    for line_no, raw_line in section_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            if current is not None:
+                blocks.append(current)
+                current = None
+            continue
+        if stripped.startswith(("- ", "* ")) and not raw_line.startswith((" ", "\t")):
+            if current is not None:
+                blocks.append(current)
+            if stripped == "- (promote validated patterns here with evidence links)":
+                current = None
+                continue
+            current = (line_no, [raw_line])
+        elif current is not None:
+            current[1].append(raw_line)
+    if current is not None:
+        blocks.append(current)
+
+    header_re = re.compile(r"^\[(\d{4}-\d{2}-\d{2})\]\s+([^:：]+)[:：]\s*(.*)$")
+    for idx, (line_no, block_lines) in enumerate(blocks, 1):
+        first = block_lines[0].strip()
+        raw = first[2:].strip() if first.startswith(("- ", "* ")) else first
+        full_text = "\n".join(line.rstrip() for line in block_lines).strip()
+        m = header_re.match(raw)
+        entry_date: Optional[str] = None
+        kind: Optional[str] = None
+        content = raw
+        malformed = True
+        if m:
+            try:
+                parse_date_str(m.group(1))
+                entry_date = m.group(1)
+                kind = m.group(2).strip()
+                content = m.group(3).strip()
+                malformed = not bool(kind and content)
+            except ValueError:
+                malformed = True
+        title_source = content or raw
+        split_title = re.split(r"[。：:]|\.\s+", title_source, maxsplit=1)[0].strip()
+        title = split_title[:48] if split_title else title_source[:48]
+        wikilinks = [link.strip() for link in PAGE_LINK_RE.findall(full_text) if link.strip()]
+        dated_links = sorted({
+            d
+            for link in wikilinks
+            for d in CANONICAL_ISO_DATE_RE.findall(link)
+        })
+        entries.append({
+            "index": idx,
+            "line": line_no,
+            "date": entry_date,
+            "kind": kind,
+            "title": title,
+            "raw": raw,
+            "content": content,
+            "full_text": full_text,
+            "malformed": malformed,
+            "wikilinks": wikilinks,
+            "dated_links": dated_links,
+        })
+    return entries
+
+
+def inspect_canonical_hygiene(entries: List[Dict[str, object]]) -> Dict[str, object]:
+    """Run deterministic formal hygiene checks on Canonical Memories."""
+    seen_norm: Dict[str, int] = {}
+    duplicates: List[Dict[str, object]] = []
+    malformed: List[Dict[str, object]] = []
+    missing_dated: List[Dict[str, object]] = []
+    broken_links: List[Dict[str, object]] = []
+
+    for entry in entries:
+        line_no = int(entry["line"])  # type: ignore[arg-type]
+        title = str(entry["title"])
+        if entry.get("malformed"):
+            malformed.append({"line": line_no, "title": title})
+        norm = re.sub(r"\s+", " ", str(entry.get("content") or entry.get("raw") or "")).strip()
+        if norm in seen_norm:
+            duplicates.append({
+                "line": line_no,
+                "first_line": seen_norm[norm],
+                "title": title,
+            })
+        else:
+            seen_norm[norm] = line_no
+        if not entry.get("dated_links"):
+            missing_dated.append({"line": line_no, "title": title})
+        for link in entry.get("wikilinks") or []:  # type: ignore[union-attr]
+            target = str(link).split("|", 1)[0].split("#", 1)[0].strip()
+            if not target:
+                continue
+            if _resolve_canonical_wikilink(target) is None:
+                broken_links.append({"line": line_no, "title": title, "target": target})
+
+    has_issues = bool(duplicates or malformed or missing_dated or broken_links)
+    return {
+        "canonical_count": len(entries),
+        "duplicate_entries": duplicates,
+        "malformed_entries": malformed,
+        "missing_dated_links": missing_dated,
+        "broken_links": broken_links,
+        "has_issues": has_issues,
+    }
+
+
+def _parse_canonical_pending_file(text: str) -> Dict[str, object]:
+    proposed_m = CANONICAL_PENDING_PROPOSED_RE.search(text)
+    sha_m = CANONICAL_PENDING_BASE_SHA_RE.search(text)
+    items: List[Dict[str, object]] = []
+    current: Optional[Dict[str, object]] = None
+    item_heading_re = re.compile(r"^##\s+Item\s+\d+\s*[·\-]\s*([a-z-]+)\s*$")
+    field_re = re.compile(r"^- \*\*([^*]+)\*\*:\s*(.*)$")
+    field_map = {
+        "Original": "match",
+        "New evidence": "new_evidence_raw",
+        "What changed": "what_changed",
+        "Proposed change": "proposed_change",
+        "Preserve": "preserve",
+        "Rationale": "rationale",
+    }
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        hm = item_heading_re.match(line)
+        if hm:
+            if current is not None:
+                items.append(current)
+            current = {
+                "action": hm.group(1).strip(),
+                "match": "",
+                "new_evidence": [],
+                "what_changed": "",
+                "proposed_change": "",
+                "preserve": "",
+                "rationale": "",
+            }
+            continue
+        if current is None:
+            continue
+        fm = field_re.match(line)
+        if fm:
+            label, val = fm.group(1).strip(), fm.group(2).strip()
+            key = field_map.get(label)
+            if key == "new_evidence_raw":
+                current["new_evidence"] = [
+                    part.strip() for part in val.split(";") if part.strip()
+                ]
+            elif key:
+                current[key] = val
+    if current is not None:
+        items.append(current)
+    return {
+        "proposed_date": proposed_m.group(1) if proposed_m else None,
+        "base_canonical_sha256": sha_m.group(1).lower() if sha_m else None,
+        "items": items,
+    }
+
+
+def _render_canonical_pending_file(
+    proposed_date: str,
+    base_canonical_sha256: str,
+    items: List[Dict[str, object]],
+) -> str:
+    lines = [
+        "# Canonical Memory Pending Review",
+        "",
+        f"> Proposed: [[{proposed_date}]]",
+        f"> Base canonical SHA-256: `{base_canonical_sha256}`",
+        "> Status: pending Henry's confirmation (no automatic edits to `journal/memory.md`; clear after review via `audit-canonical-memory --date YYYY-MM-DD --clear-pending`).",
+        "",
+    ]
+    for idx, item in enumerate(items, 1):
+        evidence_str = "; ".join(str(e).strip() for e in item["new_evidence"])  # type: ignore[union-attr]
+        lines.extend([
+            f"## Item {idx} · {item['action']}",
+            "",
+            f"- **Original**: {item['match']}",
+            f"- **New evidence**: {evidence_str}",
+            f"- **What changed**: {item['what_changed']}",
+            f"- **Proposed change**: {item['proposed_change']}",
+            f"- **Preserve**: {item['preserve']}",
+            f"- **Rationale**: {item['rationale']}",
+            "",
+        ])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def inspect_canonical_pending_diff(current_canonical_sha256: Optional[str] = None) -> Dict[str, object]:
+    path = canonical_review_pending_path()
+    if not path.exists():
+        return {
+            "exists": False,
+            "path": str(path),
+            "proposed_date": None,
+            "base_canonical_sha256": None,
+            "item_count": 0,
+            "stale": False,
+        }
+    text = read_text(path)
+    if not text.strip():
+        return {
+            "exists": False,
+            "path": str(path),
+            "proposed_date": None,
+            "base_canonical_sha256": None,
+            "item_count": 0,
+            "stale": False,
+        }
+    parsed = _parse_canonical_pending_file(text)
+    base_sha = parsed["base_canonical_sha256"]
+    stale = bool(current_canonical_sha256 and base_sha and base_sha != current_canonical_sha256)
+    items = parsed["items"]
+    return {
+        "exists": bool(items),
+        "path": str(path),
+        "proposed_date": parsed["proposed_date"],
+        "base_canonical_sha256": base_sha,
+        "item_count": len(items),  # type: ignore[arg-type]
+        "stale": stale,
+    }
+
+
+def stage_canonical_pending_diff(
+    target: date,
+    payload: dict,
+    dry_run: bool = False,
+) -> Dict[str, object]:
+    """Validate and stage private pending Canonical review diffs without mutating memory.md."""
+    if not MEMORY_FILE.exists():
+        raise FileNotFoundError(f"Memory file not found: {MEMORY_FILE}")
+    if not isinstance(payload, dict):
+        raise ValueError("Pending canonical review payload must be a JSON object")
+
+    memory_text = read_text(MEMORY_FILE)
+    current_sha = canonical_section_sha256(memory_text)
+    base_sha = str(payload.get("base_canonical_sha256") or "").strip().lower()
+    if not base_sha:
+        raise ValueError("Pending canonical diff requires base_canonical_sha256")
+    if base_sha != current_sha:
+        raise ValueError(
+            "Stale canonical version: base_canonical_sha256 does not match current ## Canonical Memories"
+        )
+
+    raw_items = payload.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise ValueError("Pending canonical diff requires a non-empty items list")
+
+    canonical_entries = parse_canonical_entries(memory_text)
+    canonical_raws = {str(entry["raw"]) for entry in canonical_entries}
+
+    def _clean_single_line(value: object, field_name: str) -> str:
+        text_val = re.sub(r"\s+", " ", str(value or "")).strip()
+        if not text_val:
+            raise ValueError(f"Pending canonical diff item requires non-empty {field_name}")
+        return text_val
+
+    validated: List[Dict[str, object]] = []
+    for raw_item in raw_items:
+        if not isinstance(raw_item, dict):
+            raise ValueError("Each pending canonical diff item must be an object")
+        action = str(raw_item.get("action") or "").strip()
+        if action not in CANONICAL_PENDING_ACTIONS:
+            raise ValueError(
+                f"Unsupported pending canonical diff action: {action!r} "
+                f"(allowed: {', '.join(CANONICAL_PENDING_ACTIONS)})"
+            )
+        match_raw = str(raw_item.get("match") or "").strip()
+        if match_raw.startswith(("- ", "* ")):
+            match_raw = match_raw[2:].strip()
+        if not match_raw or "\n" in match_raw:
+            raise ValueError("Pending canonical diff item requires a single-line exact match")
+        if match_raw not in canonical_raws:
+            raise ValueError(f"Canonical entry not found in journal/memory.md: {match_raw}")
+
+        evidence_raw = raw_item.get("new_evidence")
+        if isinstance(evidence_raw, str):
+            evidence_list = [e.strip() for e in evidence_raw.split(";") if e.strip()]
+        elif isinstance(evidence_raw, list):
+            evidence_list = [
+                re.sub(r"\s+", " ", str(e or "")).strip()
+                for e in evidence_raw
+                if str(e or "").strip()
+            ]
+        else:
+            evidence_list = []
+        if not evidence_list:
+            raise ValueError("Pending canonical diff item requires non-empty new_evidence")
+        if not any(CANONICAL_ISO_DATE_RE.search(ev) for ev in evidence_list):
+            raise ValueError("Pending canonical diff new_evidence must cite at least one dated source (YYYY-MM-DD)")
+
+        validated.append({
+            "action": action,
+            "match": match_raw,
+            "new_evidence": evidence_list,
+            "what_changed": _clean_single_line(raw_item.get("what_changed"), "what_changed"),
+            "proposed_change": _clean_single_line(raw_item.get("proposed_change"), "proposed_change"),
+            "preserve": _clean_single_line(raw_item.get("preserve"), "preserve"),
+            "rationale": _clean_single_line(raw_item.get("rationale"), "rationale"),
+        })
+
+    out_path = canonical_review_pending_path()
+    existing_items: List[Dict[str, object]] = []
+    existing_proposed: Optional[str] = None
+    existing_sha: Optional[str] = None
+    existing_text = read_text(out_path) if out_path.exists() else ""
+    if existing_text.strip():
+        parsed_existing = _parse_canonical_pending_file(existing_text)
+        existing_items = list(parsed_existing["items"])  # type: ignore[arg-type]
+        existing_proposed = parsed_existing["proposed_date"]  # type: ignore[assignment]
+        existing_sha = parsed_existing["base_canonical_sha256"]  # type: ignore[assignment]
+        orphaned = [
+            str(item["match"])
+            for item in existing_items
+            if str(item["match"]) not in canonical_raws
+        ]
+        if orphaned:
+            raise ValueError(
+                "Existing pending canonical diff contains stale item(s) no longer matching "
+                "## Canonical Memories; review and clear with --clear-pending first: "
+                + orphaned[0]
+            )
+
+    merged: List[Dict[str, object]] = list(existing_items)
+    by_match: Dict[str, int] = {str(item["match"]): idx for idx, item in enumerate(merged)}
+    changed = False
+    for item in validated:
+        key = str(item["match"])
+        if key in by_match:
+            idx = by_match[key]
+            if merged[idx] != item:
+                merged[idx] = item
+                changed = True
+        else:
+            by_match[key] = len(merged)
+            merged.append(item)
+            changed = True
+
+    if existing_text.strip():
+        if existing_sha != current_sha:
+            changed = True
+    else:
+        changed = True
+
+    proposed_date = target.isoformat() if changed or not existing_proposed else existing_proposed
+    rendered = _render_canonical_pending_file(proposed_date, current_sha, merged)
+    if existing_text == rendered:
+        changed = False
+    if changed and not dry_run:
+        _write_text_atomic(out_path, rendered)
+    return {
+        "date": target.isoformat(),
+        "dry_run": bool(dry_run),
+        "path": str(out_path),
+        "base_canonical_sha256": current_sha,
+        "staged_count": len(merged),
+        "changed": changed,
+    }
+
+
+def clear_canonical_pending_diff() -> bool:
+    path = canonical_review_pending_path()
+    if path.exists():
+        path.unlink()
+        return True
+    return False
+
+
+def scan_canonical_review_changes(
+    window_start: date,
+    window_end: date,
+    canonical_entries: List[Dict[str, object]],
+) -> Dict[str, object]:
+    """Discover new/revised materials in [window_start, window_end] using existing indexes."""
+    # 1. Active Hypotheses in memory.md with header or inline dated links in window
+    active_updates: List[Dict[str, object]] = []
+    if MEMORY_FILE.exists():
+        mem_text = read_text(MEMORY_FILE)
+        in_active = False
+        header_re = re.compile(r"^[-*]\s+\[(\d{4}-\d{2}-\d{2})\]\s+([^:：]+)[:：]")
+        for line_no, raw_line in enumerate(mem_text.splitlines(), 1):
+            if raw_line.startswith("## Active Hypotheses"):
+                in_active = True
+                continue
+            if in_active and raw_line.startswith("## "):
+                break
+            if not in_active:
+                continue
+            stripped = raw_line.strip()
+            m = header_re.match(stripped)
+            if not m:
+                continue
+            matched_dates = _extract_iso_dates_in_range(stripped, window_start, window_end)
+            if matched_dates:
+                links = [l.split("|", 1)[0].split("#", 1)[0].strip() for l in PAGE_LINK_RE.findall(stripped)]
+                active_updates.append({
+                    "line": line_no,
+                    "date": m.group(1),
+                    "slug": m.group(2).strip(),
+                    "matched_dates": matched_dates,
+                    "links": sorted(set(l for l in links if l)),
+                })
+
+    # 2. Recent archive entries (catches graduated/archived entries moved out of Active)
+    recent_archives: List[Dict[str, object]] = []
+    if MEMORY_ARCHIVE_FILE.exists():
+        arch_re = re.compile(
+            r"\(Archived:\s*\[\[(\d{4}-\d{2}-\d{2})\]\];\s*action=([^;)]+)(?:;\s*reason=([^)]*))?\)"
+        )
+        slug_re = re.compile(r"^[-*]\s+\[(\d{4}-\d{2}-\d{2})\]\s+([^:：]+)[:：]")
+        for line_no, raw_line in enumerate(read_text(MEMORY_ARCHIVE_FILE).splitlines(), 1):
+            am = arch_re.search(raw_line)
+            if not am:
+                continue
+            try:
+                arch_day = date.fromisoformat(am.group(1))
+            except ValueError:
+                continue
+            if not (window_start <= arch_day <= window_end):
+                continue
+            sm = slug_re.match(raw_line.strip())
+            body_before_marker = raw_line[:am.start()]
+            links = [l.split("|", 1)[0].split("#", 1)[0].strip() for l in PAGE_LINK_RE.findall(body_before_marker)]
+            recent_archives.append({
+                "line": line_no,
+                "archived_date": am.group(1),
+                "action": am.group(2).strip(),
+                "slug": sm.group(2).strip() if sm else "",
+                "entry_date": sm.group(1) if sm else "",
+                "links": sorted(set(l for l in links if l)),
+            })
+
+    # 3. Changed Topic pages (both native journal/topics/*.md and registered topics/00-index.md)
+    changed_topics: List[Dict[str, object]] = []
+    seen_topic_paths: set[str] = set()
+    root_resolved = ROOT.resolve()
+
+    def _rel_str(p: Path) -> str:
+        try:
+            return p.resolve().relative_to(root_resolved).as_posix()
+        except ValueError:
+            return str(p)
+
+    topics_root = page_dir("topics")
+    if topics_root.is_dir():
+        for page in sorted(topics_root.glob("*.md")):
+            if page.name == "00-index.md":
+                continue
+            seen_topic_paths.add(str(page.resolve()))
+            text = read_text(page)
+            try:
+                fields, _ = split_people_page(text)
+            except ValueError:
+                fields = {}
+            matched_dates = _extract_iso_dates_in_range(text, window_start, window_end)
+            updated_str = str(fields.get("updated") or "").strip()
+            if updated_str:
+                try:
+                    u_day = date.fromisoformat(updated_str)
+                    if window_start <= u_day <= window_end and updated_str not in matched_dates:
+                        matched_dates = sorted(set(matched_dates + [updated_str]))
+                except ValueError:
+                    pass
+            if matched_dates:
+                aliases = [str(a) for a in (fields.get("aliases") or []) if str(a).strip()]
+                changed_topics.append({
+                    "slug": page.stem,
+                    "name": str(fields.get("name") or page.stem),
+                    "relpath": _rel_str(page),
+                    "aliases": aliases,
+                    "matched_dates": matched_dates,
+                    "source": "native",
+                })
+
+    for reg in topic_registry_entries():
+        if "error" in reg:
+            continue
+        reg_path = Path(str(reg["path"]))
+        if str(reg_path.resolve()) in seen_topic_paths or not reg_path.is_file():
+            continue
+        seen_topic_paths.add(str(reg_path.resolve()))
+        matched_dates = _extract_iso_dates_in_range(read_text(reg_path), window_start, window_end)
+        if matched_dates:
+            changed_topics.append({
+                "slug": str(reg["slug"]),
+                "name": str(reg["name"]),
+                "relpath": str(reg["relpath"]),
+                "aliases": list(reg.get("aliases") or []),  # type: ignore[arg-type]
+                "matched_dates": matched_dates,
+                "source": "registered",
+            })
+
+    # 4. Changed People & Book pages (frontmatter updated or trail ## YYYY-MM-DD sections)
+    changed_people: List[Dict[str, object]] = []
+    changed_books: List[Dict[str, object]] = []
+    trail_day_re = re.compile(r"^##\s+(\d{4}-\d{2}-\d{2})\b", re.MULTILINE)
+    for kind, bucket in (("people", changed_people), ("books", changed_books)):
+        pdir = page_dir(kind)
+        if not pdir.is_dir():
+            continue
+        for page in sorted(pdir.glob("*.md")):
+            if page.name == "00-index.md" or page.stem.endswith(TRAIL_SUFFIX):
+                continue
+            text = read_text(page)
+            try:
+                fields, _ = split_people_page(text)
+            except ValueError:
+                fields = {}
+            matched_dates: List[str] = []
+            updated_str = str(fields.get("updated") or "").strip()
+            if updated_str:
+                try:
+                    u_day = date.fromisoformat(updated_str)
+                    if window_start <= u_day <= window_end:
+                        matched_dates.append(updated_str)
+                except ValueError:
+                    pass
+            trail_file = pdir / f"{page.stem}{TRAIL_SUFFIX}.md"
+            if trail_file.is_file():
+                for day_str in trail_day_re.findall(read_text(trail_file)):
+                    try:
+                        t_day = date.fromisoformat(day_str)
+                    except ValueError:
+                        continue
+                    if window_start <= t_day <= window_end:
+                        matched_dates.append(day_str)
+            matched_dates = sorted(set(matched_dates))
+            if matched_dates:
+                aliases = [str(a) for a in (fields.get("aliases") or []) if str(a).strip()]
+                bucket.append({
+                    "slug": page.stem,
+                    "name": str(fields.get("name") or page.stem),
+                    "relpath": _rel_str(page),
+                    "aliases": aliases,
+                    "matched_dates": matched_dates,
+                })
+
+    # 5. Changed or closed Disconfirmation sheets (reads both 00-readme.md status table and sheet conclusions)
+    changed_disconfirmations: List[Dict[str, object]] = []
+    ddir = disconfirmation_dir()
+    readme_statuses: Dict[str, str] = {}
+    readme_path = ddir / "00-readme.md"
+    if readme_path.is_file():
+        for raw_line in read_text(readme_path).splitlines():
+            line = raw_line.strip()
+            if not (line.startswith("|") and line.endswith("|")):
+                continue
+            cells = [c.strip() for c in re.split(r"\|(?![^\[]*\]\])", line.strip("|"))]
+            if len(cells) < 4:
+                continue
+            link_hits = PAGE_LINK_RE.findall(cells[0])
+            if not link_hits:
+                continue
+            slug_key = Path(link_hits[0].split("|", 1)[0].strip()).stem
+            if slug_key and cells[3] and cells[3] != "状态":
+                readme_statuses[slug_key] = cells[3]
+
+    conclusion_re = re.compile(r"结论[^：:\n]*[：:]\s*(.+)")
+    inline_status_markers = ("已作废", "已收掉", "已取消", "已结案", "进行中", "作废", "卷子到此收掉", "取消")
+    if ddir.is_dir():
+        for sheet in sorted(ddir.glob("*.md")):
+            if sheet.name == "00-readme.md":
+                continue
+            body = read_text(sheet)
+            matched_dates = _extract_iso_dates_in_range(body, window_start, window_end)
+            if not matched_dates:
+                continue
+            heading_m = re.search(r"^#\s+(.+)$", body, re.MULTILINE)
+            status_hits: List[str] = []
+            idx_status = readme_statuses.get(sheet.stem)
+            if idx_status:
+                status_hits.append(idx_status)
+            for cm in conclusion_re.finditer(body):
+                val = cm.group(1).strip()
+                if not val or "到时候填" in val:
+                    continue
+                if val not in status_hits:
+                    status_hits.append(val[:80])
+            if not status_hits:
+                for marker in inline_status_markers:
+                    if marker in body and "到时候填" not in body:
+                        status_hits.append(marker)
+                        break
+            changed_disconfirmations.append({
+                "slug": sheet.stem,
+                "title": heading_m.group(1).strip() if heading_m else sheet.stem,
+                "relpath": _rel_str(sheet),
+                "matched_dates": matched_dates,
+                "status_signals": status_hits,
+            })
+
+    # 6. Recent insights.jsonl entries in window
+    recent_insights: List[Dict[str, object]] = []
+    if INSIGHTS_FILE.is_file():
+        for raw_line in read_text(INSIGHTS_FILE).splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict) or "_schema" in rec:
+                continue
+            rec_date_raw = str(rec.get("date") or "").strip()
+            try:
+                rec_day = date.fromisoformat(rec_date_raw)
+            except ValueError:
+                continue
+            if window_start <= rec_day <= window_end:
+                recent_insights.append({
+                    "id": str(rec.get("id") or ""),
+                    "date": rec_date_raw,
+                    "type": str(rec.get("type") or ""),
+                    "name": str(rec.get("name") or ""),
+                    "refs": list(rec.get("refs") or []),
+                })
+
+    # 7. Existing diary dates in [window_start, window_end] (no full-vault scan)
+    window_diaries: List[str] = []
+    if JOURNAL_DIR.is_dir():
+        y, m = window_start.year, window_start.month
+        end_ym = (window_end.year, window_end.month)
+        while (y, m) <= end_ym:
+            month_dir = JOURNAL_DIR / f"{y:04d}" / f"{m:02d}"
+            if month_dir.is_dir():
+                for dp in sorted(month_dir.glob("????-??-??.md")):
+                    try:
+                        d_val = date.fromisoformat(dp.stem)
+                    except ValueError:
+                        continue
+                    if window_start <= d_val <= window_end:
+                        window_diaries.append(dp.stem)
+            if m == 12:
+                y, m = y + 1, 1
+            else:
+                m += 1
+
+    # 8. Deterministic candidate matching against Canonical entries
+    #    High-precision signals: direct links to changed topic/people/book/disconfirmation pages,
+    #    topic alias hits, and shared dated anchors from Active updates or non-promoted archives
+    #    (skipping noisy generic person aliases like family terms and already-promoted archive shells).
+    changed_pages_for_match: List[Tuple[str, Dict[str, object], Optional["re.Pattern[str]"]]] = []
+    for kind_label, items in (
+        ("topic", changed_topics),
+        ("person", changed_people),
+        ("book", changed_books),
+    ):
+        for item in items:
+            pat = None
+            if kind_label == "topic":
+                names = [str(item["name"])] + [str(a) for a in item.get("aliases") or []]  # type: ignore[union-attr]
+                valid_names = [n for n in names if n and not people_alias_problem(n)]
+                pat = people_alias_pattern(valid_names) if valid_names else None
+            changed_pages_for_match.append((kind_label, item, pat))
+
+    active_link_dates: Dict[str, List[str]] = {}
+    for act in active_updates:
+        for link in act.get("links") or []:  # type: ignore[union-attr]
+            for d_str in CANONICAL_ISO_DATE_RE.findall(str(link)):
+                active_link_dates.setdefault(d_str, []).append(f"active:{act['slug']}")
+    for arc in recent_archives:
+        if arc.get("action") == "promote-canonical":
+            continue
+        for link in arc.get("links") or []:  # type: ignore[union-attr]
+            for d_str in CANONICAL_ISO_DATE_RE.findall(str(link)):
+                active_link_dates.setdefault(d_str, []).append(f"archived:{arc['slug'] or arc['action']}")
+
+    candidate_canonical: List[Dict[str, object]] = []
+    for entry in canonical_entries:
+        reasons: List[str] = []
+        canon_text = str(entry["full_text"])
+        canon_targets = {
+            str(l).split("|", 1)[0].split("#", 1)[0].strip()
+            for l in (entry.get("wikilinks") or [])  # type: ignore[union-attr]
+        }
+        canon_targets_no_ext = {t[:-3] if t.endswith(".md") else t for t in canon_targets}
+
+        for kind_label, item, pat in changed_pages_for_match:
+            rel = str(item["relpath"])
+            rel_no_ext = rel[:-3] if rel.endswith(".md") else rel
+            slug = str(item["slug"])
+            if rel in canon_targets or rel_no_ext in canon_targets_no_ext or slug in canon_targets_no_ext:
+                reasons.append(f"linked_{kind_label}:{slug}")
+            elif pat is not None and pat.search(canon_text):
+                reasons.append(f"alias_{kind_label}:{slug}")
+
+        for disc in changed_disconfirmations:
+            rel = str(disc["relpath"])
+            rel_no_ext = rel[:-3] if rel.endswith(".md") else rel
+            slug = str(disc["slug"])
+            if rel in canon_targets or rel_no_ext in canon_targets_no_ext or slug in canon_targets_no_ext:
+                reasons.append(f"linked_disconfirmation:{slug}")
+
+        for d_str in entry.get("dated_links") or []:  # type: ignore[union-attr]
+            for src in active_link_dates.get(str(d_str), []):
+                tag = f"shared_anchor:{d_str}({src})"
+                if tag not in reasons:
+                    reasons.append(tag)
+
+        if reasons:
+            candidate_canonical.append({
+                "index": entry["index"],
+                "line": entry["line"],
+                "date": entry["date"],
+                "title": entry["title"],
+                "reasons": reasons,
+            })
+
+    return {
+        "window_start": window_start.isoformat(),
+        "window_end": window_end.isoformat(),
+        "active_updates": active_updates,
+        "recent_archives": recent_archives,
+        "changed_topics": changed_topics,
+        "changed_people": changed_people,
+        "changed_books": changed_books,
+        "changed_disconfirmations": changed_disconfirmations,
+        "recent_insights": recent_insights,
+        "window_diaries": window_diaries,
+        "candidate_canonical": candidate_canonical,
+    }
+
+
+def audit_canonical_memory(
+    target: date,
+    force_scan: bool = False,
+) -> Dict[str, object]:
+    """Read-only check of Canonical weekly/monthly review schedule, hygiene, and delta signals."""
+    state = load_canonical_review_state()
+    schedule = evaluate_canonical_review_schedule(target, state)
+    memory_exists = MEMORY_FILE.exists()
+    memory_text = read_text(MEMORY_FILE) if memory_exists else ""
+    memory_sha = sha256_text(memory_text) if memory_exists else None
+    canonical_sha = canonical_section_sha256(memory_text) if memory_exists else None
+    pending = inspect_canonical_pending_diff(canonical_sha)
+
+    report: Dict[str, object] = {
+        **schedule,
+        "state_path": str(canonical_review_state_path()),
+        "memory_exists": memory_exists,
+        "memory_sha256": memory_sha,
+        "canonical_sha256": canonical_sha,
+        "pending_diff": pending,
+        "hygiene": None,
+        "changes": None,
+        "canonical_inventory": None,
+    }
+
+    if not schedule["due"] and not force_scan:
+        return report
+
+    entries = parse_canonical_entries(memory_text) if memory_exists else []
+    report["hygiene"] = inspect_canonical_hygiene(entries)
+    win_start_raw = schedule.get("window_start")
+    win_end_raw = schedule.get("window_end")
+    win_start = parse_date_str(str(win_start_raw)) if win_start_raw else (target - timedelta(days=6))
+    win_end = parse_date_str(str(win_end_raw)) if win_end_raw else target
+    report["changes"] = scan_canonical_review_changes(win_start, win_end, entries)
+    if schedule["mode"] == "monthly" or force_scan:
+        report["canonical_inventory"] = [
+            {
+                "index": e["index"],
+                "line": e["line"],
+                "date": e["date"],
+                "kind": e["kind"],
+                "title": e["title"],
+            }
+            for e in entries
+        ]
+    return report
+
+
+def complete_canonical_review(
+    target: date,
+    outcome: str,
+    mode: Optional[str] = None,
+    note: str = "",
+    missing_evidence: Optional[List[str]] = None,
+) -> Dict[str, object]:
+    """Advance private Canonical review state after a clean, complete review."""
+    cleaned_missing = [str(m).strip() for m in (missing_evidence or []) if str(m).strip()]
+    if cleaned_missing:
+        raise ValueError(
+            "Cannot complete canonical review while evidence is missing; use --record-incomplete instead"
+        )
+    if outcome not in CANONICAL_REVIEW_OUTCOMES:
+        raise ValueError(
+            f"Unsupported canonical review outcome: {outcome!r} "
+            f"(allowed: {', '.join(CANONICAL_REVIEW_OUTCOMES)})"
+        )
+    memory_text = read_text(MEMORY_FILE) if MEMORY_FILE.exists() else ""
+    canonical_sha = canonical_section_sha256(memory_text) if memory_text else None
+    if outcome == "staged_pending":
+        pending = inspect_canonical_pending_diff(canonical_sha)
+        if not pending["exists"] or int(pending["item_count"]) < 1:  # type: ignore[arg-type]
+            raise ValueError(
+                "Outcome 'staged_pending' requires a non-empty journal/canonical-review-pending.md"
+            )
+        if pending["stale"]:
+            raise ValueError(
+                "Cannot complete with 'staged_pending' while journal/canonical-review-pending.md is stale vs ## Canonical Memories"
+            )
+
+    state = load_canonical_review_state()
+    schedule = evaluate_canonical_review_schedule(target, state)
+    last_raw = state.get("last_completed_date")
+    last_completed = parse_date_str(str(last_raw)) if last_raw else None
+    if last_completed is not None and target < last_completed:
+        raise ValueError(
+            f"Cannot complete canonical review for {target.isoformat()} earlier than "
+            f"last_completed_date {last_completed.isoformat()}"
+        )
+    if last_completed is not None and target == last_completed and not state.get("incomplete_run"):
+        return {
+            "date": target.isoformat(),
+            "status": "already_completed_today",
+            "changed": False,
+            "mode": state.get("last_completed_mode"),
+            "last_completed_date": state.get("last_completed_date"),
+            "last_completed_month": state.get("last_completed_month"),
+            "outcome": state.get("last_outcome"),
+        }
+
+    computed_mode = str(schedule["mode"])
+    if not schedule["due"]:
+        if mode is None:
+            raise ValueError(
+                f"Canonical review is not due on {target.isoformat()} ({schedule['status']}); "
+                "pass --mode weekly|monthly only for an explicit ad-hoc review"
+            )
+        effective_mode = mode
+    else:
+        if mode is not None and computed_mode == "monthly" and mode == "weekly":
+            raise ValueError(
+                f"Monthly canonical review is due for {target.strftime('%Y-%m')}; "
+                "cannot mark complete as weekly-only"
+            )
+        effective_mode = mode or computed_mode
+
+    if effective_mode not in {"weekly", "monthly"}:
+        raise ValueError(f"Canonical review mode must be weekly or monthly, got {effective_mode!r}")
+
+    canonical_count = len(parse_canonical_entries(memory_text)) if memory_text else 0
+    pending_info = inspect_canonical_pending_diff(canonical_sha)
+    win_start = schedule.get("window_start") or (
+        (last_completed + timedelta(days=1)).isoformat()
+        if last_completed is not None
+        else (target - timedelta(days=6)).isoformat()
+    )
+    win_end = target.isoformat()
+
+    run_record: Dict[str, object] = {
+        "date": target.isoformat(),
+        "mode": effective_mode,
+        "window_start": win_start,
+        "window_end": win_end,
+        "status": "completed",
+        "outcome": outcome,
+        "canonical_count": canonical_count,
+        "staged_count": int(pending_info["item_count"]),  # type: ignore[arg-type]
+        "missing_evidence": [],
+        "recorded_at": datetime.now().astimezone().isoformat(),
+    }
+    if note.strip():
+        run_record["note"] = note.strip()
+
+    state["last_completed_date"] = target.isoformat()
+    state["last_completed_mode"] = effective_mode
+    if effective_mode == "monthly":
+        state["last_completed_month"] = target.strftime("%Y-%m")
+    state["last_outcome"] = outcome
+    state["incomplete_run"] = None
+    recent = list(state.get("recent_runs") or [])  # type: ignore[arg-type]
+    recent.append(run_record)
+    state["recent_runs"] = recent[-CANONICAL_REVIEW_MAX_RECENT_RUNS:]
+    save_canonical_review_state(state)
+    return {
+        "date": target.isoformat(),
+        "status": "completed",
+        "changed": True,
+        "mode": effective_mode,
+        "last_completed_date": state["last_completed_date"],
+        "last_completed_month": state["last_completed_month"],
+        "outcome": outcome,
+        "state_path": str(canonical_review_state_path()),
+    }
+
+
+def record_incomplete_canonical_review(
+    target: date,
+    reason: str,
+    missing_evidence: Optional[List[str]] = None,
+    mode: Optional[str] = None,
+) -> Dict[str, object]:
+    """Record a failed or incomplete Canonical review without advancing completion watermarks."""
+    cleaned_reason = reason.strip()
+    cleaned_missing = [str(m).strip() for m in (missing_evidence or []) if str(m).strip()]
+    if not cleaned_reason and not cleaned_missing:
+        raise ValueError("Recording an incomplete review requires --reason or --missing-evidence")
+
+    state = load_canonical_review_state()
+    last_raw = state.get("last_completed_date")
+    last_completed = parse_date_str(str(last_raw)) if last_raw else None
+    if last_completed is not None and target <= last_completed:
+        raise ValueError(
+            f"Cannot record incomplete canonical review on {target.isoformat()}; "
+            f"already completed through {last_completed.isoformat()}"
+        )
+
+    schedule = evaluate_canonical_review_schedule(target, state)
+    if not schedule["due"] and mode is None:
+        raise ValueError(
+            f"Canonical review is not due on {target.isoformat()} ({schedule['status']}); "
+            "pass --mode weekly|monthly only when recording an explicit ad-hoc incomplete run"
+        )
+    existing_inc = state.get("incomplete_run")
+    if isinstance(existing_inc, dict) and existing_inc.get("window_start"):
+        win_start = str(existing_inc["window_start"])
+    else:
+        win_start = str(
+            schedule.get("window_start")
+            or (
+                (last_completed + timedelta(days=1)).isoformat()
+                if last_completed is not None
+                else (target - timedelta(days=6)).isoformat()
+            )
+        )
+    effective_mode = mode or (
+        str(schedule["mode"]) if schedule["mode"] in {"weekly", "monthly"} else "weekly"
+    )
+    if effective_mode not in {"weekly", "monthly"}:
+        raise ValueError(f"Canonical review mode must be weekly or monthly, got {effective_mode!r}")
+
+    inc_record: Dict[str, object] = {
+        "date": target.isoformat(),
+        "mode": effective_mode,
+        "window_start": win_start,
+        "window_end": target.isoformat(),
+        "status": "incomplete",
+        "reason": cleaned_reason or "missing required primary evidence",
+        "missing_evidence": cleaned_missing,
+        "recorded_at": datetime.now().astimezone().isoformat(),
+    }
+    state["incomplete_run"] = inc_record
+    recent = list(state.get("recent_runs") or [])  # type: ignore[arg-type]
+    recent.append(inc_record)
+    state["recent_runs"] = recent[-CANONICAL_REVIEW_MAX_RECENT_RUNS:]
+    save_canonical_review_state(state)
+    return {
+        "date": target.isoformat(),
+        "status": "incomplete",
+        "changed": True,
+        "mode": effective_mode,
+        "last_completed_date": state["last_completed_date"],
+        "last_completed_month": state["last_completed_month"],
+        "incomplete_run": inc_record,
+        "state_path": str(canonical_review_state_path()),
+    }
+
+
+def format_canonical_review_report(report: Dict[str, object]) -> List[str]:
+    status = str(report.get("status") or "not_due")
+    if not report.get("due") and report.get("changes") is None:
+        line = f"Canonical review ({report['date']}): {status}"
+        if report.get("last_completed_date"):
+            line += (
+                f" (covered through {report['last_completed_date']}, "
+                f"last month={report.get('last_completed_month') or 'none'}, "
+                f"last outcome={report.get('last_outcome') or 'none'})"
+            )
+        pending = report.get("pending_diff") or {}
+        if pending.get("exists"):  # type: ignore[union-attr]
+            stale_tag = " [STALE]" if pending.get("stale") else ""  # type: ignore[union-attr]
+            line += f"; pending diff: {pending['item_count']} item(s){stale_tag}"  # type: ignore[index]
+        return [line]
+
+    reasons = ", ".join(report.get("reasons") or [])  # type: ignore[arg-type]
+    lines = [
+        f"Canonical review ({report['date']}): mode={report['mode']} "
+        f"({reasons or 'manual_scan'}), window={report.get('window_start')}..{report.get('window_end')}"
+    ]
+    inc = report.get("incomplete_run")
+    if isinstance(inc, dict):
+        missing = ", ".join(inc.get("missing_evidence") or [])
+        lines.append(
+            f"- previous incomplete run ({inc.get('date')}): {inc.get('reason')}"
+            + (f" | missing: {missing}" if missing else "")
+        )
+    hygiene = report.get("hygiene") or {}
+    lines.append(
+        f"- canonical entries: {hygiene.get('canonical_count', 0)}; "  # type: ignore[union-attr]
+        f"duplicates={len(hygiene.get('duplicate_entries') or [])}, "  # type: ignore[union-attr]
+        f"malformed={len(hygiene.get('malformed_entries') or [])}, "  # type: ignore[union-attr]
+        f"missing_dated={len(hygiene.get('missing_dated_links') or [])}, "  # type: ignore[union-attr]
+        f"broken_links={len(hygiene.get('broken_links') or [])}"  # type: ignore[union-attr]
+    )
+    changes = report.get("changes") or {}
+    lines.append(
+        f"- delta signals: active={len(changes.get('active_updates') or [])}, "  # type: ignore[union-attr]
+        f"archived={len(changes.get('recent_archives') or [])}, "  # type: ignore[union-attr]
+        f"topics={len(changes.get('changed_topics') or [])}, "  # type: ignore[union-attr]
+        f"people={len(changes.get('changed_people') or [])}, "  # type: ignore[union-attr]
+        f"books={len(changes.get('changed_books') or [])}, "  # type: ignore[union-attr]
+        f"disconfirmations={len(changes.get('changed_disconfirmations') or [])}, "  # type: ignore[union-attr]
+        f"insights={len(changes.get('recent_insights') or [])}, "  # type: ignore[union-attr]
+        f"diaries={len(changes.get('window_diaries') or [])}"  # type: ignore[union-attr]
+    )
+    candidates = changes.get("candidate_canonical") or []  # type: ignore[union-attr]
+    if candidates:
+        preview = ", ".join(f"L{c['line']} {c['title']}" for c in candidates[:8])
+        lines.append(f"- candidate canonical ({len(candidates)}): {preview}")
+    pending = report.get("pending_diff") or {}
+    if pending.get("exists"):  # type: ignore[union-attr]
+        stale_tag = " [STALE vs current memory.md]" if pending.get("stale") else ""  # type: ignore[union-attr]
+        lines.append(
+            f"- pending diff: {pending['item_count']} item(s) at {pending['path']}{stale_tag}"  # type: ignore[index]
+        )
+    return lines
+
+
+def cmd_audit_canonical_memory(args: argparse.Namespace) -> None:
+    target = parse_date_str(args.date) if args.date else date.today()
+    action_flags = sum(
+        bool(x)
+        for x in (
+            getattr(args, "complete", False),
+            getattr(args, "record_incomplete", False),
+            getattr(args, "stage_pending_file", None),
+            getattr(args, "clear_pending", False),
+        )
+    )
+    if action_flags > 1:
+        raise ValueError(
+            "Choose at most one action flag among --complete, --record-incomplete, "
+            "--stage-pending-file, and --clear-pending"
+        )
+
+    if getattr(args, "stage_pending_file", None):
+        payload_path = Path(args.stage_pending_file).expanduser()
+        payload = json.loads(read_text(payload_path))
+        result = stage_canonical_pending_diff(
+            target,
+            payload,
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Canonical pending diff ({'dry-run' if result['dry_run'] else 'staged'}): "
+                f"{result['staged_count']} item(s), changed={result['changed']}, path={result['path']}"
+            )
+        return
+
+    if getattr(args, "clear_pending", False):
+        cleared = clear_canonical_pending_diff()
+        result = {
+            "date": target.isoformat(),
+            "cleared": cleared,
+            "path": str(canonical_review_pending_path()),
+        }
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Cleared canonical pending diff: {result['path']}"
+                if cleared
+                else f"No canonical pending diff to clear: {result['path']}"
+            )
+        return
+
+    if getattr(args, "complete", False):
+        outcome = getattr(args, "outcome", None)
+        if not outcome:
+            raise ValueError("--complete requires --outcome (no_changes | updated | staged_pending)")
+        result = complete_canonical_review(
+            target,
+            outcome=outcome,
+            mode=getattr(args, "mode", None),
+            note=getattr(args, "note", "") or "",
+            missing_evidence=getattr(args, "missing_evidence", None),
+        )
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Canonical review {result['status']}: date={result['date']}, "
+                f"mode={result['mode']}, outcome={result['outcome']}, changed={result['changed']}"
+            )
+        return
+
+    if getattr(args, "record_incomplete", False):
+        result = record_incomplete_canonical_review(
+            target,
+            reason=getattr(args, "reason", "") or "",
+            missing_evidence=getattr(args, "missing_evidence", None),
+            mode=getattr(args, "mode", None),
+        )
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"Canonical review recorded incomplete ({result['date']}, mode={result['mode']}): "
+                f"watermarks unchanged (last_completed_date={result['last_completed_date']})"
+            )
+        return
+
+    report = audit_canonical_memory(target, force_scan=bool(getattr(args, "force_scan", False)))
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    for line in format_canonical_review_report(report):
+        print(line)
+
+
 def cmd_compact_memory(args: argparse.Namespace) -> None:
     """Move expired Active Hypotheses from memory.md to memory-archive.md (manual safety CLI)."""
     if not MEMORY_FILE.exists():
@@ -12095,6 +13516,43 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--days", type=int, default=MEMORY_RETENTION_DAYS, help="Active retention window in days (default: 30).")
     s.add_argument("--json", action="store_true", help="Emit structured JSON report.")
     s.set_defaults(func=cmd_audit_memory_aging)
+
+    s = sub.add_parser(
+        "audit-canonical-memory",
+        help="Lightweight weekly/monthly Canonical Memory review schedule, hygiene check, delta scan, and pending-diff staging.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Pending diff JSON schema for --stage-pending-file:\n"
+            "  {\n"
+            '    "base_canonical_sha256": "<canonical_sha256 from --json output>",\n'
+            '    "items": [\n'
+            "      {\n"
+            '        "action": "supplement-canonical|revise-canonical|narrow-canonical|downgrade-canonical|retract-canonical|resolve-conflict",\n'
+            '        "match": "[YYYY-MM-DD] canonical: <exact verbatim line in ## Canonical Memories>",\n'
+            '        "new_evidence": ["[[YYYY-MM-DD]] ..."],\n'
+            '        "what_changed": "what new material changed",\n'
+            '        "proposed_change": "suggested revision or action",\n'
+            '        "preserve": "original wording/provenance to retain",\n'
+            '        "rationale": "evidence basis and why staged for review"\n'
+            "      }\n"
+            "    ]\n"
+            "  }"
+        ),
+    )
+    s.add_argument("--date", help="Reference date YYYY-MM-DD (defaults to today).")
+    s.add_argument("--force-scan", action="store_true", help="Run read-only hygiene and delta scan even when not scheduled.")
+    s.add_argument("--complete", action="store_true", help="Mark the review complete and update private review state.")
+    s.add_argument("--outcome", choices=list(CANONICAL_REVIEW_OUTCOMES), help="Outcome recorded with --complete.")
+    s.add_argument("--mode", choices=["weekly", "monthly"], help="Explicit review mode override when recording status.")
+    s.add_argument("--note", default="", help="Optional brief note stored in private review state.")
+    s.add_argument("--record-incomplete", action="store_true", help="Record a failed/incomplete review without advancing watermarks.")
+    s.add_argument("--reason", default="", help="Reason for --record-incomplete.")
+    s.add_argument("--missing-evidence", action="append", default=[], help="Missing evidence source(s) requiring follow-up (repeatable).")
+    s.add_argument("--stage-pending-file", help="Private JSON file describing pending Canonical diffs to stage (never edits memory.md).")
+    s.add_argument("--clear-pending", action="store_true", help="Remove journal/canonical-review-pending.md after Henry's review.")
+    s.add_argument("--dry-run", action="store_true", help="Validate --stage-pending-file without writing.")
+    s.add_argument("--json", action="store_true", help="Emit structured JSON output.")
+    s.set_defaults(func=cmd_audit_canonical_memory)
 
     s = sub.add_parser("migrate-page-trail")
     s.add_argument("--slug", required=True, help="The people page to split into a page and a trail.")
