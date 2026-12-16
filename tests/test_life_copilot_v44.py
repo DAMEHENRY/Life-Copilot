@@ -136,6 +136,133 @@ class TestDiaryVoiceWriteback(unittest.TestCase):
             self.assertIn("## 💬 From Kai", text)
 
 
+class TestDiaryMetaWriteback(unittest.TestCase):
+    TEMPLATE_DIARY = """#diary
+#  📅  2026-12-16
+## 🧭 Daily Suggestion
+
+## 💭 Thoughts & Reflections
+
+Some thoughts.
+
+## 📸 Daily Moment
+> 
+
+## 💬 From Kai
+
+## 🧭 Tomorrow Projection Input
+- **Tomorrow anchor**:
+- **Context / track**:
+
+## 🏃‍♂️ Habits (Optional)
+- [ ] Sports: 
+- [ ] Reading:
+- [ ] Podcast:
+
+## ✍️ Writing State
+- Time: 
+- Place: 
+- Mood: 
+
+## What Life Copilot Said
+"""
+
+    def test_fills_all_empty_fields(self):
+        updated, report = copilot.apply_diary_meta_to_journal(
+            self.TEMPLATE_DIARY,
+            {
+                "daily_moment": "The professor said I felt a bit like Lei Jun.",
+                "tomorrow_anchor": "Options book ch.2 & proposal outline",
+                "tomorrow_context": "Financial engineering",
+                "habits": {
+                    "Sports": "Leg day 40m",
+                    "Reading": "Hull Ch.1",
+                    "Podcast": "a16z — Second",
+                },
+                "writing_state": {
+                    "Time": "22:25",
+                    "Place": "Bed",
+                    "Mood": "Relaxed",
+                },
+            },
+        )
+        self.assertEqual(report["skipped_non_empty"], [])
+        self.assertEqual(report["missing_sections"], [])
+        self.assertIn("daily_moment", report["updated"])
+        self.assertIn("habits.Podcast", report["updated"])
+        self.assertIn("writing_state.Time", report["updated"])
+        self.assertIn("## 📸 Daily Moment\n> The professor said I felt a bit like Lei Jun.\n\n## 💬 From Kai", updated)
+        self.assertIn("- **Tomorrow anchor**: Options book ch.2 & proposal outline", updated)
+        self.assertIn("- **Context / track**: Financial engineering", updated)
+        self.assertIn("- [x] Sports: Leg day 40m", updated)
+        self.assertIn("- [x] Reading: Hull Ch.1", updated)
+        self.assertIn("- [x] Podcast: a16z — Second", updated)
+        self.assertIn("- Time: 22:25", updated)
+        self.assertIn("- Place: Bed", updated)
+        self.assertIn("- Mood: Relaxed", updated)
+
+    def test_never_overwrites_handwritten_fields(self):
+        prefilled = (
+            self.TEMPLATE_DIARY
+            .replace("## 📸 Daily Moment\n> ", "## 📸 Daily Moment\n> My handwritten moment")
+            .replace("- **Tomorrow anchor**:", "- **Tomorrow anchor**: My own anchor")
+            .replace("- [ ] Reading:", "- [x] Reading: Existing book")
+            .replace("- Mood: ", "- Mood: Calm")
+        )
+        updated, report = copilot.apply_diary_meta_to_journal(
+            prefilled,
+            {
+                "daily_moment": "Should NOT overwrite",
+                "tomorrow_anchor": "Should NOT overwrite",
+                "tomorrow_context": "New context",
+                "habits": {
+                    "Reading": "Should NOT overwrite",
+                    "Podcast": "a16z — Second",
+                },
+                "writing_state": {
+                    "Time": "22:30",
+                    "Mood": "Should NOT overwrite",
+                },
+            },
+        )
+        self.assertEqual(
+            set(report["skipped_non_empty"]),
+            {"daily_moment", "tomorrow_anchor", "habits.Reading", "writing_state.Mood"},
+        )
+        self.assertEqual(
+            set(report["updated"]),
+            {"tomorrow_context", "habits.Podcast", "writing_state.Time"},
+        )
+        self.assertIn("> My handwritten moment", updated)
+        self.assertNotIn("Should NOT overwrite", updated)
+        self.assertIn("- **Tomorrow anchor**: My own anchor", updated)
+        self.assertIn("- **Context / track**: New context", updated)
+        self.assertIn("- [x] Reading: Existing book", updated)
+        self.assertIn("- [x] Podcast: a16z — Second", updated)
+        self.assertIn("- Time: 22:30", updated)
+        self.assertIn("- Mood: Calm", updated)
+
+    def test_cmd_writeback_diary_meta_writes_json_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            journal_dir = root / "journal"
+            jp = journal_dir / "2026" / "12" / "2026-12-16.md"
+            jp.parent.mkdir(parents=True)
+            jp.write_text(self.TEMPLATE_DIARY, encoding="utf-8")
+            in_file = root / "meta.json"
+            in_file.write_text(
+                json.dumps({"habits": {"Podcast": "a16z — Second"}, "writing_state": {"Time": "22:25"}}),
+                encoding="utf-8",
+            )
+            with patch.object(copilot, "ROOT", root), patch.object(copilot, "JOURNAL_DIR", journal_dir):
+                copilot.cmd_writeback_diary_meta(
+                    SimpleNamespace(date="2026-12-16", input_file=str(in_file))
+                )
+            text = jp.read_text(encoding="utf-8")
+            self.assertIn("- [x] Podcast: a16z — Second", text)
+            self.assertIn("- Time: 22:25", text)
+
+
 class TestBedtimeRecognition(unittest.TestCase):
     def test_direct_equivalent_requests_trigger(self):
         prompts = [

@@ -5909,6 +5909,176 @@ def cmd_writeback_diary_voice(args: argparse.Namespace) -> None:
     print(str(jp))
 
 
+def _locate_h2_section(text: str, heading: str) -> tuple[int, int] | None:
+    """Return (body_start, body_end) for an exact `## <heading>` section."""
+    m = re.search(rf"(?m)^##[ \t]+{re.escape(heading)}[ \t]*$", text)
+    if not m:
+        return None
+    body_start = m.end()
+    after = text[body_start:]
+    next_h2 = re.search(r"(?m)^## ", after)
+    body_end = body_start + next_h2.start() if next_h2 else len(text)
+    return body_start, body_end
+
+
+def apply_diary_meta_to_journal(journal_text: str, meta: dict[str, Any]) -> tuple[str, dict[str, list[str]]]:
+    """Fill empty structured diary metadata fields without ever overwriting existing user content.
+
+    Supported keys in `meta` (all optional):
+    - daily_moment: str (explicitly cued by Henry; fills `## 📸 Daily Moment` only if empty)
+    - tomorrow_anchor: str (fills `- **Tomorrow anchor**:` only if empty)
+    - tomorrow_context: str (fills `- **Context / track**:` only if empty)
+    - habits: dict with optional keys Sports / Reading / Podcast (str or True; fills only if unchecked & empty)
+    - writing_state: dict with optional keys Time / Place / Mood (str; fills only if empty)
+    """
+    updated_fields: list[str] = []
+    skipped_non_empty: list[str] = []
+    missing_sections: list[str] = []
+    text = journal_text
+
+    # 1. Daily Moment
+    dm_val = meta.get("daily_moment")
+    if isinstance(dm_val, str) and dm_val.strip():
+        span = _locate_h2_section(text, "📸 Daily Moment")
+        if span is None:
+            missing_sections.append("📸 Daily Moment")
+        else:
+            b_start, b_end = span
+            body = text[b_start:b_end]
+            # Strip blockquote markers and whitespace to check whether anything is already written.
+            existing_plain = re.sub(r"(?m)^[ \t]*>[ \t]*", "", body).strip()
+            if existing_plain:
+                skipped_non_empty.append("daily_moment")
+            else:
+                lines = [ln.strip() for ln in dm_val.strip().splitlines()]
+                quoted = "\n".join(
+                    (ln if ln.startswith(">") else (f"> {ln}" if ln else ">"))
+                    for ln in lines
+                )
+                tail = text[b_end:]
+                sep = "\n\n" if tail else "\n"
+                text = text[:b_start] + "\n" + quoted + sep + tail
+                updated_fields.append("daily_moment")
+
+    # 2. Tomorrow Projection Input
+    t_anchor = meta.get("tomorrow_anchor")
+    t_context = meta.get("tomorrow_context")
+    t_pairs = [
+        ("tomorrow_anchor", "Tomorrow anchor", t_anchor),
+        ("tomorrow_context", "Context / track", t_context),
+    ]
+    if any(isinstance(v, str) and v.strip() for _, _, v in t_pairs):
+        span = _locate_h2_section(text, "🧭 Tomorrow Projection Input")
+        if span is None:
+            missing_sections.append("🧭 Tomorrow Projection Input")
+        else:
+            b_start, b_end = span
+            body = text[b_start:b_end]
+            changed = False
+            for field_key, label, val in t_pairs:
+                if not (isinstance(val, str) and val.strip()):
+                    continue
+                clean_val = " ".join(val.strip().splitlines()).strip()
+                pat = re.compile(rf"(?m)^(- \*\*{re.escape(label)}\*\*:)[ \t]*(.*)$")
+                m = pat.search(body)
+                if not m:
+                    continue
+                if m.group(2).strip():
+                    skipped_non_empty.append(field_key)
+                else:
+                    body = body[: m.start()] + f"{m.group(1)} {clean_val}" + body[m.end() :]
+                    updated_fields.append(field_key)
+                    changed = True
+            if changed:
+                text = text[:b_start] + body + text[b_end:]
+
+    # 3. Habits (Optional)
+    habits = meta.get("habits")
+    if isinstance(habits, dict) and habits:
+        span = _locate_h2_section(text, "🏃‍♂️ Habits (Optional)")
+        if span is None:
+            missing_sections.append("🏃‍♂️ Habits (Optional)")
+        else:
+            b_start, b_end = span
+            body = text[b_start:b_end]
+            changed = False
+            for habit_key in ("Sports", "Reading", "Podcast"):
+                raw_val = habits.get(habit_key)
+                if raw_val is None or raw_val is False:
+                    continue
+                if isinstance(raw_val, str) and not raw_val.strip():
+                    continue
+                pat = re.compile(rf"(?m)^- \[([ xX])\] {re.escape(habit_key)}:[ \t]*(.*)$")
+                m = pat.search(body)
+                if not m:
+                    continue
+                already_checked = m.group(1).lower() == "x"
+                already_text = bool(m.group(2).strip())
+                if already_checked or already_text:
+                    skipped_non_empty.append(f"habits.{habit_key}")
+                else:
+                    if raw_val is True:
+                        repl = f"- [x] {habit_key}:"
+                    else:
+                        clean_val = " ".join(str(raw_val).strip().splitlines()).strip()
+                        repl = f"- [x] {habit_key}: {clean_val}"
+                    body = body[: m.start()] + repl + body[m.end() :]
+                    updated_fields.append(f"habits.{habit_key}")
+                    changed = True
+            if changed:
+                text = text[:b_start] + body + text[b_end:]
+
+    # 4. Writing State
+    ws = meta.get("writing_state")
+    if isinstance(ws, dict) and ws:
+        span = _locate_h2_section(text, "✍️ Writing State")
+        if span is None:
+            missing_sections.append("✍️ Writing State")
+        else:
+            b_start, b_end = span
+            body = text[b_start:b_end]
+            changed = False
+            for ws_key in ("Time", "Place", "Mood"):
+                raw_val = ws.get(ws_key)
+                if not (isinstance(raw_val, str) and raw_val.strip()):
+                    continue
+                clean_val = " ".join(raw_val.strip().splitlines()).strip()
+                pat = re.compile(rf"(?m)^(- {re.escape(ws_key)}:)[ \t]*(.*)$")
+                m = pat.search(body)
+                if not m:
+                    continue
+                if m.group(2).strip():
+                    skipped_non_empty.append(f"writing_state.{ws_key}")
+                else:
+                    body = body[: m.start()] + f"{m.group(1)} {clean_val}" + body[m.end() :]
+                    updated_fields.append(f"writing_state.{ws_key}")
+                    changed = True
+            if changed:
+                text = text[:b_start] + body + text[b_end:]
+
+    return text, {
+        "updated": updated_fields,
+        "skipped_non_empty": skipped_non_empty,
+        "missing_sections": missing_sections,
+    }
+
+
+def cmd_writeback_diary_meta(args: argparse.Namespace) -> None:
+    target = parse_date_str(args.date)
+    jp = journal_path_for_date(target)
+    input_path = Path(args.input_file)
+    if not input_path.exists():
+        raise FileNotFoundError(f"Input file not found: {input_path}")
+    meta = json.loads(read_text(input_path))
+    if not isinstance(meta, dict):
+        raise ValueError("Diary meta input JSON must be an object")
+    journal_text = read_text(jp) if jp.exists() else render_diary_from_template(target)
+    updated, report = apply_diary_meta_to_journal(journal_text, meta)
+    if report["updated"] or not jp.exists():
+        write_text(jp, updated)
+    print(json.dumps({"path": str(jp), **report}, ensure_ascii=False, indent=2))
+
+
 def cmd_writeback_thought(args: argparse.Namespace) -> None:
     target = parse_date_str(args.date)
     jp = journal_path_for_date(target)
@@ -13285,6 +13455,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--date", required=True)
     s.add_argument("--input-file", required=True)
     s.set_defaults(func=cmd_writeback_diary_voice)
+
+    s = sub.add_parser(
+        "writeback-diary-meta",
+        help="Fill empty structured diary metadata (Daily Moment, Tomorrow Projection Input, Habits, Writing State) without overwriting handwritten content.",
+    )
+    s.add_argument("--date", required=True)
+    s.add_argument("--input-file", required=True)
+    s.set_defaults(func=cmd_writeback_diary_meta)
 
     s = sub.add_parser("writeback-chat-capture")
     s.add_argument("--date", required=True)
