@@ -14,7 +14,7 @@
    - Henry 的经历、想法、澄清 → `Thoughts & Reflections`。
    - Copilot 对 Henry 的关系性回应 → `What Life Copilot Said`；不承载 memory audit、Board / inbox 或工具状态。
    - 前一日分析产生的当日建议 → `Daily Suggestion`。
-5. **写入边界**：只写任务授权范围和仓库允许路径；不覆盖手写内容或用户未提交修改。删除、移动、Life Board apply 和 `--force` 覆盖都需要明确授权。例外（经 Henry 明确授权）：Diary Mode 第 4.5 步允许向 macOS Calendar 与 Reminders `Backlog` 直接追加经去重的高确定性新条目，禁止静默删除或覆写已有日程/提醒。
+5. **写入边界**：只写任务授权范围和仓库允许路径；不覆盖手写内容或用户未提交修改。删除、移动、Life Board apply 和 `--force` 覆盖都需要明确授权。例外（经 Henry 明确授权）：（1）Diary Mode 第 4.5 步允许向 macOS Calendar 与 Reminders `Backlog` 直接追加经去重的高确定性新条目，禁止静默删除或覆写已有日程/提醒；（2）`voice-memo-to-text` 在转写写回与压缩归档校验通过后，允许删除着陆区（`iCloud Drive/voice-memos/` 或 `~/Downloads/voice-memos/` 顶层）的未压缩导出原件（`archive.py --delete-source`）。
 6. **演化硬下限**：所有 golden cases 必须通过，目标案例必须改善，其他案例不得退化；必须保留 provenance、独立提交和可回滚快照。
 7. **非递归生效**：每次闭合至多晋升一个规则族，新规则从下一次任务开始生效，当前运行不得递归改写自己。
 

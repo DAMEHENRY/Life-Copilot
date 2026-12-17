@@ -33,7 +33,7 @@ Diary Mode 是带持久化副作用的完整分析工作流，只有以下明确
 **要读的文件（按顺序）：**
 -1. **语音日记前置路由（Voice Intake Gate）**：先查目标日 `## 💭 Thoughts & Reflections`（不含 `### 对话补记`）有无手写正文，并只扫顶层检查 `iCloud Drive/voice-memos/`（主）与 `~/Downloads/voice-memos/`（回退）有无当日（含次日 `00:00–04:00`）待处理录音：
     - 有手写正文且无待处理录音 → 直接进第 0 步。
-    - 无手写正文且有匹配录音（≤60 分钟且非明显讲座）→ 自动跑 `voice-memo-to-text` Skill 的 Mode B（转写写回并压缩归档），随后无缝续跑第 0 步并在执行说明简报；超 60 分钟或疑似讲座先确认。
+    - 无手写正文且有匹配录音（≤60 分钟且非明显讲座）→ 自动跑 `voice-memo-to-text` Skill 的 Mode B（转写写回、压缩归档并清理着陆区未压缩原件），随后无缝续跑第 0 步并在执行说明简报；超 60 分钟或疑似讲座先确认。
     - 二者皆有 → 先问该录音是日记补充还是无关备忘；二者皆无 → 先问是否待导出录音或仅凭 traces 分析。
 0. 若目标日期日记文件已存在，先运行 `python3 scripts/copilot.py writeback-ai-day --date YYYY-MM-DD` 归档当天 AI 对话并在 `## 💬 From Kai` 维护每来源一条 wikilink（来源与过滤见 `AGENTS.md`）。OpenClaw/Kai 与 ChatGPT 网页为必需源，失败则停止；其余可选源失败仅告警注明，不中断。日记不存在则跳过；零消息正常。
 0.5. 先读 `writeback-ai-day` 列出的当日时间轴（索引，原话仍引 trace），再整读当天每份 trace（每份只读一次，核对原话用 `grep -F`）；提取未入日记的 Henry 经历、想法和澄清（排除工具过程、AI 分析及已有内容），有新增则写临时文件并运行 `python3 scripts/copilot.py writeback-chat-capture --date YYYY-MM-DD --input-file <tmp>`（按稳定 `capture-id` 更新，不覆盖手写；无新内容则 no-op）。微信原文同样整读并看相关图片，转发保留引用层级、不抄入 capture（详见 `AGENTS.md`）。
