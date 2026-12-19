@@ -1,8 +1,8 @@
 # Life Copilot
 
-> Version: v4.10 (2026-12-10)
+> Version: v4.11 (2026-12-19)
 > Runtime: Antigravity / Codex / Claude Code / OpenCode / DeepSeek Harness / Kai (Telegram) + Obsidian + macOS EventKit + local files
-> Design notes: [docs/rfcs/life-copilot-v4.10-rfc.md](docs/rfcs/life-copilot-v4.10-rfc.md) ([RFC index](docs/rfcs/00-index.md))
+> Design notes: [docs/rfcs/life-copilot-v4.11-rfc.md](docs/rfcs/life-copilot-v4.11-rfc.md) ([RFC index](docs/rfcs/00-index.md))
 
 Life Copilot is Henry's local personal operating system. It is not a task app, a scheduler, or a database. It is a small set of Markdown files, prompts, and deterministic scripts that help AI agents read the right local evidence, preserve provenance, and move the right thread forward with minimal friction.
 
@@ -54,8 +54,8 @@ Once a day passes Diary Mode's Entry Gate, the default closing flow runs in orde
 1. **Analysis Writeback** — person-first relational response written to `What Life Copilot Said` via `writeback-journal` (no memory/Board/inbox/tool noise).
 1.5. **Colour of the Day** — non-figurative daily painting via `paint-day` ([prompts/day-colour.md](prompts/day-colour.md)), placed above the response body.
 2. **Memory, Pages & Disconfirmation** — backstage `maintain-memory` (`--dry-run` → apply → reread), plus on-demand updates to mentioned `people / books / topics` pages and active disconfirmation sheets (`journal/disconfirmation/`).
-3. **Life Board Audit Gate** — `audit-life-board` (7-day global / 14-day per-track staleness & 24 KB budget) plus event-driven check; proposals are staged to `journal/life-board-pending-patch.md` via `stage-life-board-patch` and never applied without Henry's approval.
-4. **Inbox Audit** — inspect `inbox/` against `inbox/00-readme.md` and propose destinations (no unapproved moves/deletes).
+3. **Life Board maintenance** — audit global and per-track freshness, check the day’s evidence, then apply supported changes directly. A stale base hash stops a write so the agent can reread and merge. The previous board is saved privately.
+4. **Inbox filing** — choose private destinations using capture context and shelf indexes. Move the files and log verified moves newest first via `flush-inbox`. Update destination indexes and current links. Leave unresolved items in place.
 4.5. **Calendar & Reminders Audit** — deduplicate against the next 14 days of Apple Calendar events and open `Backlog` reminders via `eventkit-ctl`, directly adding only high-certainty new events or time-bounded follow-ups.
 4.6. **System Evolution Audit (lightweight)** — run `audit-system-rules` on Sunday, month-end, or after switching to a new model family; report `review_due` without auto-stamping `--complete-review` at night.
 5. **Daily Suggestion Writeback** — short target-day direction (`today` voice) via `writeback-daily-suggestion`, reflecting post-inbox and post-calendar state.
@@ -79,7 +79,8 @@ Different kinds of text never mix into the same section or command:
 | Internship host full-period archive | `journal/ai-conversations/zshs-internship-*/` | `backfill-zshs` |
 | Durable memory transactions | `journal/memory.md` + `memory-archive.md` | `maintain-memory` / `audit-memory-aging` |
 | People / book / topic pages & trails | `journal/{people,books,topics}/` | `maintain-page --kind {people,books,topics}` |
-| Life Board audit & staged patches | `life-board.md` / `life-board-pending-patch.md` | `audit-life-board`, `stage-life-board-patch`, `writeback-life-board` |
+| Board maintenance | `life-board.md`, `journal/.history/life-board/` | `audit-life-board`, `writeback-life-board` |
+| Inbox filing | `inbox/00-readme.md`, `inbox/flush-log.md` | `flush-inbox`, `sort-flush-log` |
 | Apple Calendar & Reminders (`Backlog`) | macOS EventKit + `schedule-snapshot.json` | `./tools/apple-eventkit/eventkit-ctl` |
 
 ### Daily Trace Sources
@@ -102,7 +103,10 @@ python3 scripts/copilot.py writeback-daily-suggestion --source-date YYYY-MM-DD -
 python3 scripts/copilot.py maintain-memory --date YYYY-MM-DD --input-file /tmp/ops.json --dry-run
 python3 scripts/copilot.py audit-memory-aging --date YYYY-MM-DD
 python3 scripts/copilot.py maintain-page --kind topics --slug SLUG --input-file /tmp/page.md --base-sha256 SHA --dry-run
-python3 scripts/copilot.py audit-life-board --date YYYY-MM-DD
+python3 scripts/copilot.py audit-life-board --date YYYY-MM-DD --json
+python3 scripts/copilot.py writeback-life-board --date YYYY-MM-DD --input-file /tmp/board.md --base-sha256 SHA
+python3 scripts/copilot.py flush-inbox --date YYYY-MM-DD --input-file /tmp/moves.json --dry-run
+python3 scripts/copilot.py sort-flush-log --dry-run
 ```
 
 ---
@@ -124,6 +128,8 @@ Memory is split so standing context stays within a single read budget (24 KB) wh
 ## 5. Active Board, Schedule & Resources
 
 - **`life-board.md`**: slow-variable context map where each track holds only *Active question*, *Next artifact*, *Stop condition*, and *Status* (with `updated [[YYYY-MM-DD]]`). High-frequency logs stay in project files; closed tracks move to `journal/life-board-archive.md`.
+- **Direct maintenance** — During diary closeout or a requested maintenance task, update the board from evidence and file inbox materials without per-item approval. Use the audit’s `board_sha256` for the complete replacement board. `stage-life-board-patch` is for requested previews only. The agent reports concrete changes after verification.
+- **Inbox manifest** — supply `{"moves":[{"source":"inbox/example.md","destination":"resources/media/example.md","reason":"Reference transcript"}]}`. Each move may also include an expected `sha256`. Omit `--dry-run` to execute. The command preserves batch order, puts later batches first even on the same date, and rejects existing destinations. Backdated runs go under their own date. See the [maintenance RFC](docs/rfcs/life-copilot-v4.11-rfc.md) for scope and recovery.
 - **Conversational projection**: `Tomorrow Projection Input` in the daily template is a low-friction hint surface (*Tomorrow anchor*, *Context / track*, *Known limits*, *Do-not-expand*), not a script gate.
 - **Cross-entry schedule awareness**: before answering date/availability questions or proposing schedules, Mac agents and Kai consult `tools/apple-eventkit/schedule-snapshot.json` (or query `./tools/apple-eventkit/eventkit-ctl` directly on Mac). Named locations use `tools/apple-eventkit/places.json` so iCloud sync preserves native travel-time alerts on iPhone.
 - **Resources shelves**: `resources/` routes reference material into topical folders (`health-data/`, `uibe/`, `sops/`, `better-life/`, `media/`, `frameworks/`, `family-education/`, `finance-quant/`, `my-work/`, `ai-research/`, `proxy/`), each anchored by a `00-index.md`.
@@ -167,4 +173,4 @@ git diff --check
 
 ---
 
-*Last updated: 2026-12-10*
+*Last updated: 2026-12-19*

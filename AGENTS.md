@@ -1,6 +1,6 @@
 # Life Copilot — Codex
 
-> Version: v4.10 (2026-11-30). Design: [[life-copilot-v4.10-rfc]].
+> Version: v4.11 (2026-12-19). Design: [[life-copilot-v4.11-rfc]].
 
 ## L2 Kernel（不可自动修改）
 
@@ -14,7 +14,7 @@
    - Henry 的经历、想法、澄清 → `Thoughts & Reflections`。
    - Copilot 对 Henry 的关系性回应 → `What Life Copilot Said`；不承载 memory audit、Board / inbox 或工具状态。
    - 前一日分析产生的当日建议 → `Daily Suggestion`。
-5. **写入边界**：只写任务授权范围和仓库允许路径；不覆盖手写内容或用户未提交修改。删除、移动、Life Board apply 和 `--force` 覆盖都需要明确授权。例外（经 Henry 明确授权）：（1）Diary Mode 第 4.5 步允许向 macOS Calendar 与 Reminders `Backlog` 直接追加经去重的高确定性新条目，禁止静默删除或覆写已有日程/提醒；（2）`voice-memo-to-text` 在转写写回与压缩归档校验通过后，允许删除着陆区（`iCloud Drive/voice-memos/` 或 `~/Downloads/voice-memos/` 顶层）的未压缩导出原件（`archive.py --delete-source`）。
+5. **写入边界**：只写任务授权范围和仓库允许路径；不覆盖手写内容或用户未提交修改。删除、其他移动和 `--force` 覆盖仍须明确授权。Henry 已授权 Diary Mode 收尾或明确要求整理时，按证据直接更新 Life Board、将 Inbox 来件移至库内私有归档位置并更新索引与日志，无需逐项批准。仅限这两项维护，禁止借此删除、覆盖同名文件、替他作新承诺或扩大其他模式的权限。原有例外包括（1）Diary Mode 第 4.5 步允许向 macOS Calendar 与 Reminders `Backlog` 直接追加经去重的高确定性新条目，禁止静默删除或覆写已有日程/提醒；（2）`voice-memo-to-text` 在转写写回与压缩归档校验通过后，允许删除着陆区（`iCloud Drive/voice-memos/` 或 `~/Downloads/voice-memos/` 顶层）的未压缩导出原件（`archive.py --delete-source`）。
 6. **演化硬下限**：所有 golden cases 必须通过，目标案例必须改善，其他案例不得退化；必须保留 provenance、独立提交和可回滚快照。
 7. **非递归生效**：每次闭合至多晋升一个规则族，新规则从下一次任务开始生效，当前运行不得递归改写自己。
 
@@ -126,18 +126,18 @@ Diary Completion Contract 中的记忆维护在后台自动执行：先检索和
 
 ## Active Board / Inbox / Seeds
 
-`life-board.md` 是 slow-variable context map，不是 todo list。每个 track 只有 Active question、Next artifact、Stop condition、Status（`Status` 开头标 `updated [[YYYY-MM-DD]]`）；已关闭轨道与旧日志归档在 `journal/life-board-archive.md`，高频明细留在项目文件，主文件保持在 24 KB（一次整读）以内。Diary Completion Contract 第 3 步结合 `audit-life-board`（逐轨 14 天新鲜度、24 KB 体积与未审补丁检查）与当天事件驱动变化提出最小 patch，落盘至 `journal/life-board-pending-patch.md`（`stage-life-board-patch`）并在次日 `Daily Suggestion` 轻提醒；未经 Henry 确认不 apply，确认后用 `writeback-life-board` 写回并自动清除待审文件，拒绝用 `clear-life-board-patch`。
+`life-board.md` 只放慢变量，每轨保留 Active question、Next artifact、Stop condition、Status（如 `` `active` — updated [[YYYY-MM-DD]] ``）。已关闭轨道和旧日志归档到 `journal/life-board-archive.md`，主板限 24 KB。收尾第 3 步先 `audit-life-board --date YYYY-MM-DD`，结合当天证据和 14 天新鲜度整读主板，最小修改后直接 `writeback-life-board --date YYYY-MM-DD --input-file <完整板> --base-sha256 <board_sha256>`。脚本留前版并防旧稿覆盖，有冲突重读合并。仅用户明确要预览时才用 `stage-life-board-patch`。不把审批提醒写进次日建议。
 
 Henry 说“加到我的 reminder”时，目标是 macOS 提醒事项的 `Backlog` 列表；优先用 `./tools/apple-eventkit/eventkit-ctl` 读写并回查，不把它改写成 Life `inbox/` 项。写日历地点时优先使用 `tools/apple-eventkit/places.json` 中的精确中文地名（`--place` / `--location`），不在 Mac 非国区环境下自动覆写坐标，保持 iCloud 同步到 iPhone 后由国行地图计算「出发时间提醒」。
 
 **全入口时间与日程感知**：凡对话（含 Mac 端各模式与 Kai）涉及具体日期、星期、时间段、约见、截止时间或「今天/明天/某天有空吗」，先参考本地日程镜像 `tools/apple-eventkit/schedule-snapshot.json`（Mac 端若刚做过改动或需实时校验/写入，直接运行 `./tools/apple-eventkit/eventkit-ctl`），核对冲突与已有安排后再给判断或建议。注意三项边界：（1）镜像仅覆盖今天起未来 30 天日程与全部未完成提醒，查过去日程仍以日记、`From Kai` 与当日时间轴为准；（2）读取时核对 `calendarUpdatedAt` / `remindersUpdatedAt` 与 `warnings`，若 `warnings` 提示某项拉取失败则不把该部分旧数据当最新事实；（3）群聊与对外协作场合禁止引用该私人日程镜像。
 
-Diary Mode 收尾流程（`prompts/diary-mode.md` 第 4.5 步）在 `Inbox Audit` 之后、`Daily Suggestion` 之前，自动回查当天记录并与未来 14 天日历及未完成提醒去重后，将高确定性的日程直写 Calendar、将有时效窗或明确跟进动作的事项直写 Reminders `Backlog`（宁缺毋滥，不写情绪建议或模糊想法），并在最终回复的执行说明中列明写入条目。
+Diary Mode 收尾流程（`prompts/diary-mode.md` 第 4.5 步）在 Inbox 归档 之后、`Daily Suggestion` 之前，自动回查当天记录并与未来 14 天日历及未完成提醒去重后，将高确定性的日程直写 Calendar、将有时效窗或明确跟进动作的事项直写 Reminders `Backlog`（宁缺毋滥，不写情绪建议或模糊想法），并在最终回复的执行说明中列明写入条目。
 
-`inbox/` 是捕获缓冲区；`seeds/` 是候选项目区；`resources/` 是分主题资料库。默认提出去向，不移动或删除。具体 flush 映射读 `inbox/00-readme.md` 与 `seeds/00-index.md`。
+`inbox/` 是捕获缓冲区。第 4 步按 `inbox/00-readme.md`、`seeds/00-index.md` 与资料库索引判断用途，直接用 `flush-inbox` 归档，回查目标和链接。`inbox/flush-log.md` 按整次记录倒排，同日最新在前。遇到去向确实不明、重名或需删除时保留原件，继续其他项。只简报实际变化和未解决的问题。
 
 ## Schedule as Projection
 
 默认日程是从 Active Board 投影出的对话建议，不运行 legacy `sync-quant-state` / `update-schedule`。只有新 Quant 训练阶段或 Henry 明确手动要求时才重新启用 legacy 流程。
 
-`Tomorrow Projection Input` 是低摩擦输入面，不是脚本 gate。`Daily Suggestion` 必须用目标日语态（“今天”），并基于 inbox audit 后的实际状态。
+`Tomorrow Projection Input` 是低摩擦输入面，不是脚本 gate。`Daily Suggestion` 必须用目标日语态（“今天”），并基于 归档后的实际状态。

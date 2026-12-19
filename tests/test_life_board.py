@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -225,6 +227,52 @@ class TestLifeBoard(unittest.TestCase):
         self.assertTrue(result["needs_audit"])
         self.assertTrue(result["over_size_budget"])
         self.assertIn("board_over_read_budget", result["reasons"])
+
+    def test_routine_update_uses_audit_hash_and_saves_recoverable_copy(self):
+        original = _board_text()
+        self.set_board(original)
+        report = audit_life_board(date(2026, 7, 7))
+        candidate = self.root / "proposal.md"
+        candidate.write_text(original.replace("Write one short reflection.", "Read the next chapter."))
+        args = SimpleNamespace(date="2026-07-07", input_file=str(candidate),
+                               base_sha256=report["board_sha256"])
+        cmd_writeback_life_board(args)
+        current = self.board_path.read_text()
+        self.assertIn("Read the next chapter.", current)
+        self.assertFalse(life_board_pending_patch_path().exists())
+        with self.assertRaisesRegex(ValueError, "changed"):
+            cmd_writeback_life_board(args)
+        self.assertEqual(self.board_path.read_text(), current)
+        copies = list((self.journal_dir / ".history/life-board").glob("*.md"))
+        self.assertEqual([p.read_text() for p in copies], [original])
+
+    def test_routine_write_does_not_consume_an_explicit_preview(self):
+        self.set_board(_board_text())
+        preview = stage_life_board_patch(date(2026, 7, 6), "Optional idea")
+        original = preview.read_bytes()
+        candidate = self.root / "updated.md"
+        candidate.write_text(_board_text())
+        cmd_writeback_life_board(SimpleNamespace(
+            date="2026-07-07", input_file=str(candidate),
+            base_sha256=audit_life_board(date(2026, 7, 7))["board_sha256"]))
+        self.assertEqual(preview.read_bytes(), original)
+
+    def test_human_readable_audit_directs_supported_writes_in_both_states(self):
+        for updated in ("2026-06-01", "2026-07-06"):
+            self.set_board(_board_text(updated))
+            with redirect_stdout(io.StringIO()) as output:
+                copilot_module.cmd_audit_life_board(SimpleNamespace(date="2026-07-07", json=False))
+            self.assertIn("writeback-life-board", output.getvalue())
+            self.assertNotIn("stage-life-board-patch", output.getvalue())
+            self.assertNotIn("approval", output.getvalue())
+
+    def test_reject_over_budget_replacement_without_touching_board(self):
+        self.set_board(_board_text())
+        candidate = self.root / "oversize.md"
+        candidate.write_text(_board_text() + "x" * 24000)
+        with self.assertRaisesRegex(ValueError, "24 KB"):
+            cmd_writeback_life_board(SimpleNamespace(date="2026-07-07", input_file=str(candidate)))
+        self.assertEqual(self.board_path.read_text(), _board_text())
 
     def test_stage_audit_and_clear_pending_patch_lifecycle(self):
         self.set_board(_board_text("2026-07-06", status_line="- **Status**: `active` — updated [[2026-07-06]]."))

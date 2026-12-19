@@ -5,7 +5,7 @@ Life Copilot — lean orchestration utilities.
 Only structural write commands that are unsafe for the model to do freehand:
 writeback-journal, writeback-thought, writeback-diary-voice, writeback-chat-capture,
 writeback-daily-suggestion, writeback-life-board, stage-life-board-patch,
-clear-life-board-patch, writeback-ai-day,
+clear-life-board-patch, flush-inbox, sort-flush-log, writeback-ai-day,
 day-timeline, finalize-ai-day, refresh-ai-day, sync-web-chats, web-chats-status,
 install-web-chats,
 writeback-memory, maintain-memory, maintain-page, append-insight, compact-memory,
@@ -35,6 +35,7 @@ import tempfile
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -642,6 +643,29 @@ def _write_text_atomic(path: Path, content: str) -> None:
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
+
+
+@contextmanager
+def _maintenance_lock(directory: Path):
+    """Serialize local read/modify/write operations across Copilot sessions on this Mac."""
+    import fcntl
+
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".write.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def _save_previous(path: Path, history: Path, target: date, original: bytes) -> Path:
+    """One recoverable copy per day and distinct prior version, outside Git."""
+    fingerprint = hashlib.sha256(original).hexdigest()
+    snapshot = history / f"{path.stem}-{target.isoformat()}-{fingerprint[:16]}.md"
+    if not snapshot.exists():
+        with snapshot.open("xb") as handle:
+            handle.write(original)
+    if snapshot.read_bytes() != original:
+        raise ValueError(f"Could not verify previous version: {snapshot}")
+    return snapshot
 
 
 def parse_date_str(value: str) -> date:
@@ -6235,8 +6259,9 @@ def audit_life_board(target: date) -> Dict[str, object]:
     if not LIFE_BOARD_FILE.exists():
         raise FileNotFoundError(f"Life Board not found: {LIFE_BOARD_FILE}")
 
-    board_text = read_text(LIFE_BOARD_FILE)
-    board_bytes = len(board_text.encode("utf-8"))
+    raw = LIFE_BOARD_FILE.read_bytes()
+    board_text = raw.decode("utf-8")
+    board_bytes = len(raw)
     over_size_budget = board_bytes > READ_BUDGET_BYTES
     last_updated = parse_life_board_last_updated(board_text)
     days_since_update = (target - last_updated).days if last_updated else None
@@ -6293,6 +6318,7 @@ def audit_life_board(target: date) -> Dict[str, object]:
     return {
         "date": target.isoformat(),
         "board_path": str(LIFE_BOARD_FILE),
+        "board_sha256": hashlib.sha256(raw).hexdigest(),
         "board_bytes": board_bytes,
         "size_budget_bytes": READ_BUDGET_BYTES,
         "over_size_budget": over_size_budget,
@@ -6324,6 +6350,7 @@ def cmd_audit_life_board(args: argparse.Namespace) -> None:
     status = "needs_audit" if result["needs_audit"] else "no_audit_needed"
     print(f"Life Board audit: {status}")
     print(f"- date: {result['date']}")
+    print(f"- board_sha256: {result['board_sha256']}")
     print(f"- last_updated: {result['last_updated'] or '(missing)'}")
     print(f"- days_since_update: {result['days_since_update']}")
     print(
@@ -6351,16 +6378,11 @@ def cmd_audit_life_board(args: argparse.Namespace) -> None:
         print("- reasons:")
         for reason in result["reasons"]:  # type: ignore[union-attr]
             print(f"  - {reason}")
-    if result["needs_audit"]:
-        print(
-            "Next step: stage a minimal patch via stage-life-board-patch (merging with any existing pending patch) "
-            "and surface a brief reminder in tomorrow's Daily Suggestion; do not edit life-board.md without Henry approval."
-        )
-    else:
-        print(
-            "Note: still run an event-driven check against today's diary/traces (rule/deadline change, locked milestone, "
-            "expired stop window, or direct drift); if any occurred, stage a minimal patch via stage-life-board-patch."
-        )
+    print(
+        "Check the day's evidence for changed rules, dates, milestones or direction even when the board is fresh. "
+        "In Diary Mode, apply supported changes directly with writeback-life-board "
+        "--base-sha256 <board_sha256>. Leave unsupported decisions open. Skip unchanged boards."
+    )
 
 
 # Largest single tool output every agent can count on receiving whole. This is
@@ -7753,7 +7775,7 @@ def stage_life_board_patch(target: date, patch_text: str) -> Path:
         header = (
             "# Life Board Pending Patch\n\n"
             f"{proposed_line}\n"
-            "> Status: pending Henry's confirmation (apply via `writeback-life-board` after approval, or dismiss via `clear-life-board-patch`).\n\n"
+            "> Status: optional preview. Routine updates go directly to the board.\n\n"
         )
         rendered = header + body + "\n"
     out_path = life_board_pending_patch_path()
@@ -7793,11 +7815,52 @@ def cmd_writeback_life_board(args: argparse.Namespace) -> None:
     validate_life_board_text(board_text)
     updated = set_life_board_last_updated(board_text, target)
     validate_life_board_text(updated)
-    write_text(LIFE_BOARD_FILE, updated)
-    print(str(LIFE_BOARD_FILE))
-    pending_path = life_board_pending_patch_path()
-    if clear_life_board_patch():
-        print(f"Cleared pending patch: {pending_path}")
+    if len(updated.encode("utf-8")) > READ_BUDGET_BYTES:
+        raise ValueError("Life Board exceeds 24 KB. Archive closed tracks and trim high-frequency detail.")
+    base = getattr(args, "base_sha256", None)
+    history = JOURNAL_DIR / ".history" / "life-board"
+    with _maintenance_lock(history):
+        original = LIFE_BOARD_FILE.read_bytes() if LIFE_BOARD_FILE.exists() else None
+        if base is not None and (original is None or hashlib.sha256(original).hexdigest() != base):
+            raise ValueError("Life Board changed since the audit. Reread it and merge the changes.")
+        if original != updated.encode("utf-8"):
+            if original is not None:
+                print(f"Previous board: {_save_previous(LIFE_BOARD_FILE, history, target, original)}")
+                if LIFE_BOARD_FILE.read_bytes() != original:
+                    raise ValueError("Life Board changed while saving. Reread it and merge the changes.")
+            _write_text_atomic(LIFE_BOARD_FILE, updated)
+            if read_text(LIFE_BOARD_FILE) != updated:
+                raise OSError("Life Board verification failed")
+        print(str(LIFE_BOARD_FILE))
+        # Preserve independent preview requests during routine, hash-checked writes.
+        if base is None and clear_life_board_patch():
+            print(f"Cleared pending patch: {life_board_pending_patch_path()}")
+
+
+def cmd_flush_inbox(args: argparse.Namespace) -> None:
+    try:
+        from scripts import inbox_flush
+    except ModuleNotFoundError:  # python3 scripts/copilot.py
+        import inbox_flush
+
+    target = parse_date_or_today(args.date)
+    history = ROOT / "journal" / ".history" / "inbox"
+    with nullcontext() if args.dry_run else _maintenance_lock(history):
+        moves = []
+        if args.input_file is not None:
+            manifest = json.loads(read_text(Path(args.input_file).expanduser()))
+            moves = inbox_flush.plan_moves(ROOT, manifest)
+            for move in moves:
+                print(f"{move.source.relative_to(ROOT.resolve())} -> "
+                      f"{move.destination.relative_to(ROOT.resolve())} [{move.sha256}]")
+
+        def publish(log: Path, content: str) -> None:
+            if not moves and log.exists():
+                print(f"Previous log: {_save_previous(log, history, target, log.read_bytes())}")
+            _write_text_atomic(log, content)
+
+        status = inbox_flush.flush(ROOT, target, moves, publish, dry_run=args.dry_run)
+        print(f"Flush log: {status} ({len(moves)} files, newest first)")
 
 
 def render_diary_from_template(target_date: date) -> str:
@@ -13500,18 +13563,29 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--json", action="store_true", help="Emit structured JSON instead of human-readable output.")
     s.set_defaults(func=cmd_check_read_budget)
 
-    s = sub.add_parser("writeback-life-board")
-    s.add_argument("--date", required=True, help="Approval date to stamp into the board Last updated line (YYYY-MM-DD).")
-    s.add_argument("--input-file", required=True, help="Path to the approved replacement board markdown.")
+    s = sub.add_parser("writeback-life-board", help="Apply an evidence-based board update and save the previous version.")
+    s.add_argument("--date", required=True, help="Date for the board Last updated line (YYYY-MM-DD).")
+    s.add_argument("--input-file", required=True, help="Complete updated board Markdown.")
+    s.add_argument("--base-sha256", help="Use board_sha256 from audit-life-board for routine writes. Omit only when explicitly applying a preview.")
     s.set_defaults(func=cmd_writeback_life_board)
 
-    s = sub.add_parser("stage-life-board-patch")
+    s = sub.add_parser("stage-life-board-patch", help="Save an optional preview when explicitly requested.")
     s.add_argument("--date", required=True, help="Proposal date to stamp into the pending patch (YYYY-MM-DD).")
     s.add_argument("--input-file", required=True, help="Path to the proposed minimal Life Board patch markdown.")
     s.set_defaults(func=cmd_stage_life_board_patch)
 
     s = sub.add_parser("clear-life-board-patch")
     s.set_defaults(func=cmd_clear_life_board_patch)
+
+    s = sub.add_parser("flush-inbox", help="Move selected inbox files to private shelves and log each verified move.")
+    s.add_argument("--date", required=True, help="Flush date (YYYY-MM-DD).")
+    s.add_argument("--input-file", required=True, help="JSON moves array under 'moves': source, destination, reason, optional sha256.")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(func=cmd_flush_inbox)
+
+    s = sub.add_parser("sort-flush-log", help="Order whole inbox log sections newest first without moving files.")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(func=cmd_flush_inbox, input_file=None, date=None)
 
     s = sub.add_parser("writeback-codex-thread")
     g = s.add_mutually_exclusive_group()

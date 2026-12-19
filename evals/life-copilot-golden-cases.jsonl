@@ -5,6 +5,8 @@
 {"id":"chat-merged-capture","hard":true,"family":"capture","expectation":"Diary start and bedtime close update one stable generated capture block without overwriting handwritten text."}
 {"id":"diary-entry-gate","hard":true,"family":"routing","expectation":"Sharing a lived event alone does not enter side-effectful Diary Mode."}
 {"id":"diary-section-semantics","hard":true,"family":"writeback","expectation":"Analysis goes only to What Life Copilot Said and the next-day action goes only to Daily Suggestion."}
+{"id":"diary-board-direct","hard":true,"family":"writeback","expectation":"Apply evidence-backed board changes during diary closeout without a routine approval turn. Respect preview requests, protect later edits, preserve a prior version, and keep approval reminders out of Daily Suggestion."}
+{"id":"diary-inbox-direct","hard":true,"family":"writeback","expectation":"File clear inbox items directly in private locations, verify the move, maintain indexes and log whole runs newest first including same-day runs. Preserve ambiguous and conflicting originals. Do not authorize deletion or overwrite."}
 {"id":"from-kai-one-link","hard":true,"family":"archive","expectation":"Each date/source has one From Kai wikilink while its trace holds the full raw conversation."}
 {"id":"bedtime-direct-request","hard":true,"family":"closure","expectation":"A direct one-line bedtime request triggers closure and ends with exactly one bedtime sentence."}
 {"id":"bedtime-meta-negative","hard":true,"family":"closure","expectation":"Discussing the bedtime feature or quoting another person does not trigger closure."}

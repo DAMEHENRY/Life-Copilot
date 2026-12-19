@@ -1,4 +1,4 @@
-# Diary Mode Prompt (v4.4)
+# Diary Mode Prompt (v4.11)
 
 # Role Definition
 
@@ -143,7 +143,7 @@ Diary Mode 是带持久化副作用的完整分析工作流，只有以下明确
 
 **Tomorrow Projection：**
 - 单独用 `writeback-daily-suggestion` 将目标日方向写入 `## 🧭 Daily Suggestion`（不混入 `What Life Copilot Said`；用目标日语态「今天/today」，保留 Provenance 行，不碰 `quant/roadmap.md`）。若当日偶有已填数值的 legacy quant feedback 节，可短提一句转入 Quant Mode。
-- **与 inbox / 日历 / Life Board 待审联动**：在 Inbox（第 4 步）与 Calendar/Reminders（第 4.5 步）后写入；已入 Calendar/`Backlog` 的硬日程不整条抄入，只留主线与留白。若当晚新存或已有新增/满 3 天未处理的 `journal/life-board-pending-patch.md`，用 1 句轻提并链到 `[[journal/life-board-pending-patch|Life Board 待确认补丁]]`。
+- **与主板、归档和日历联动**：第 3–4.5 步结束后，按已更新主板和文件实际位置写建议。Calendar / `Backlog` 已有事项不整条抄入，不写例行审批或补丁提醒。
 
 # Completion Contract（默认收尾流程）
 
@@ -154,20 +154,19 @@ Diary Mode 是带持久化副作用的完整分析工作流，只有以下明确
 1.2. **Diary Metadata Backfill（只填空项、不覆写手写）**：基于全部已读上下文（日记、AI traces、微信、`inbox/`），将高确定性项写临时 JSON 并运行 `writeback-diary-meta --date YYYY-MM-DD --input-file <tmp.json>`（无新增静默）：`habits`（有明确证据即勾 `[x]` 附简注）；`writing_state`（录音 `Time` 取 `source_mtime_hm`，`Place`/`Mood` 仅限亲口明说）；`tomorrow_anchor`/`tomorrow_context`（仅限亲口明说）；`daily_moment`（仅在录音里自然提到 `Daily Moment` 或明确指向“今天想定格的那一瞬间”时原声摘入，未提留空）。
 1.5. **Colour of the Day**：按 `prompts/day-colour.md` 后台运行 `paint-day`。
 2. **Automatic Memory Maintenance**：后台完成 `maintain-memory`（`--dry-run` 后执行并回读；遇周日或 `Memory aging alert` 一并做超期与残留指针分流）；另跑 `audit-canonical-memory --date YYYY-MM-DD --json`，仅 `due=true` 时按上文做 Canonical 周检/月检并记状态（零修改静默，仅新增待审差异或实际变更在执行说明简报）。当天证据碰到已有人物页、书页或专题页时一并维护：人物/书页按 `00-index.md` 用 `maintain-page`（有轨迹写 `--day`，无轨迹整页重写）；已登记专题/健康档案直接更新对应页，新专题用 `maintain-page --kind topics`；无新证据则 no-op。若当天自然出现命中某张在跑反证卷（见 `journal/disconfirmation/00-readme.md`）口径的样本，顺手往该卷「观察记录」补一行并在执行说明报备（无命中静默）；撞见满足立卷三门槛的新大判断时，不后台自动建，只在合适时顺口询问是否立卷。
-3. **Life Board Audit Gate**：运行 `audit-life-board`（查全局 7 天、单条 `active`/`waiting` 轨超 14 天、体积超 24 KB 及未审补丁）。即使返回 `no_audit_needed`，也须结合当天证据做**事件驱动检查**：有规则/截止日变更、里程碑锁版或完成、窗口过期、定位转向或直接冲突时，提最小 patch；未经 Henry 确认**绝不直接改 `life-board.md`**。
-   - 有新提议时，写临时文件并运行 `stage-life-board-patch --date YYYY-MM-DD --input-file <tmp>` 存至 `journal/life-board-pending-patch.md`（已有待审补丁则合并）；确认后用 `writeback-life-board` 写回（自动清空待审），拒绝用 `clear-life-board-patch`。
-   - 纪律：改 `Status` 时同步修订失效的 `Active question` / `Next artifact` / `Stop condition`，`Status` 开头标 `updated [[YYYY-MM-DD]]`；高频明细留项目文件，已 `done` 轨道与旧日志入 `journal/life-board-archive.md`，主文件控在 24 KB 内。
-4. **Inbox Audit / Closure Check**：读取 `inbox/00-readme.md` 并判断待处理文件去向。默认只建议，不移动或删除；Henry 明确授权 flush/move 时才执行。
-4.5. **Calendar & Reminders Audit（直写）**：在 `Inbox Audit` 后、`Daily Suggestion` 前，回查当天全部记录，先用 `eventkit-ctl cal events --days 14` 与 `rem list --completed false` 去重，再筛选需白天弹窗触达的事项直写（宁缺毋滥，通常 `0–3` 条，无则静默）：
+3. **Life Board 直接维护**：运行 `audit-life-board --date YYYY-MM-DD`，整读主板。核查全局 7 天、活跃轨 14 天和 24 KB，始终按当天证据检查截止、里程碑、窗口、方向变化或矛盾。无实质变化不写。
+   - 有依据就直接更新四字段中已失效的内容，保留其他轨。Status 按 `` `active` — updated [[YYYY-MM-DD]] `` 格式，完结轨与旧日志先归档到 `journal/life-board-archive.md`。用临时完整板执行 `writeback-life-board --date YYYY-MM-DD --input-file <file> --base-sha256 <审计的 board_sha256>` 并回读。版本冲突重读合并，不替 Henry 作新决定。
+4. **Inbox 直接归档**：按 `inbox/00-readme.md` 和相关索引，结合捕获缘由决定去向。用 `flush-inbox --date YYYY-MM-DD --input-file <moves.json>` 直接移动、校验并倒序记入 `inbox/flush-log.md`，更新目标索引和必要链接，回查。重名、去向不明或需删除的留原处，其他照常处理。
+4.5. **Calendar & Reminders Audit（直写）**：在 Inbox 归档 后、`Daily Suggestion` 前，回查当天全部记录，先用 `eventkit-ctl cal events --days 14` 与 `rem list --completed false` 去重，再筛选需白天弹窗触达的事项直写（宁缺毋滥，通常 `0–3` 条，无则静默）：
    - **Calendar（`cal add`）**：有明确时间/全天节点的确定实体日程；含地点优先用 `places.json` 标准中文地名（`--place`/`--location`）。
    - **Reminders `Backlog`（`rem add --list Backlog`）**：有明确时间窗、截止日或具体跟进动作的事务。
    - **禁写**：情绪/节奏建议、无检视日的开放思考题、当天已完成项。
    - **回读校验**：仅追加新条目，不删改存量；确认 `ok: true` 并在第 6 步列明目标、标题、时间/地点与 `id`。
 4.6. **System Evolution Audit（轻量）**：每周日、每月最后一天、或切换新模型家族后的首次 Diary Mode 收尾时，在后台运行 `python3 scripts/copilot.py audit-system-rules --date YYYY-MM-DD --model <current-model-slug> --json`（可将过期的 `probation` 自动转正为 `stable` 并检查 90 天/新模型家族门禁；已审过的模型家族与不同 effort 档位切换为 `no_op`）。返回 `no_op` 且无新转正时静默；若返回 `review_due`，仅在第 6 步执行说明中轻提一句待审，**禁止在夜间收尾里当场跑 `--complete-review` 自证盖章**；发生 `probation_complete` 或当天识别出可复用规则改进时，按 `prompts/evolution-policy.md` 处理并在执行说明中简短报备。
 5. **Daily Suggestion Writeback**：基于分析和 post-inbox、post-calendar/reminders 状态，将短小的目标日方向写入 `## 🧭 Daily Suggestion`。它可以是行动、边界、许可或“不新增任务”，不必把每一天变成优化项目。使用目标日语态；遇到已有不同 provenance 时不自动 `--force`。
-6. **Final Response**：先呈现关系性回应的结果，再用最短必要文字说明真实发生的维护动作（含第 4.5 步实际写入的 Calendar / Reminders 条目，以及第 4.6 步若触发的演化审计结果）。Board/inbox/memory/calendar-reminders/evolution no-op 不制造活动感。执行说明里加一行读取回执：每个必读来源（含时间轴和每份 trace）是整读还是只读了哪几段（对照读取计划），第 0.5 步 capture 是写入还是 no-op。收尾问候原样给出第 0 步拟好、已写进日记的那一句。
+6. **Final Response**：先呈现关系性回应的结果，再用最短必要文字说明真实发生的维护动作（主板改了什么、归档去向、未决例外、日历和提醒写入及触发的演化审计）。Board/inbox/memory/calendar-reminders/evolution no-op 不制造活动感。执行说明里加一行读取回执：每个必读来源（含时间轴和每份 trace）是整读还是只读了哪几段（对照读取计划），第 0.5 步 capture 是写入还是 no-op。收尾问候原样给出第 0 步拟好、已写进日记的那一句。
 
-收尾顺序：分析 → 拟收尾问候 → 写回关系性回应 → 今天的颜色 → 自动维护长期记忆与人物页 → Life Board audit → inbox audit / closure → Calendar & Reminders audit（直写）→ System Evolution audit（轻量）→ 写回 Daily Suggestion → 最终回复。
+收尾顺序：分析 → 拟收尾问候 → 写回关系性回应 → 今天的颜色 → 自动维护长期记忆与人物页 → 主板维护 → Inbox 归档 → Calendar & Reminders audit（直写）→ System Evolution audit（轻量）→ 写回 Daily Suggestion → 最终回复。
 
 # Safety Protocol
 
