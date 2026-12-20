@@ -1,10 +1,18 @@
 # Life Copilot
 
-> Version: v4.11 (2026-12-19)
+> Version: v5.0 (2026-12-20)
 > Runtime: Antigravity / Codex / Claude Code / OpenCode / DeepSeek Harness / Kai (Telegram) + Obsidian + macOS EventKit + local files
-> Design notes: [docs/rfcs/life-copilot-v4.11-rfc.md](docs/rfcs/life-copilot-v4.11-rfc.md) ([RFC index](docs/rfcs/00-index.md))
+> Design notes: [docs/rfcs/life-copilot-v5-rfc.md](docs/rfcs/life-copilot-v5-rfc.md) ([RFC index](docs/rfcs/00-index.md))
 
 Life Copilot is Henry's local personal operating system. It is not a task app, a scheduler, or a database. It is a small set of Markdown files, prompts, and deterministic scripts that help AI agents read the right local evidence, preserve provenance, and move the right thread forward with minimal friction.
+
+## What changes in v5
+
+Every full diary analysis now starts its historical review with a pair of local searches in Chinese and English. The response draws on earlier events only when the original evidence changes how the day is understood.
+
+On a Mac configured for v5, the original results remain available alongside additional leads from keyword and vector search, confirmed WeChat aliases, conversation context and reviewed image tags. A delayed reply can point back to a photo question. The reader checks the original conversation and image before citing either.
+
+[Local recall guide](tools/recall/00-readme.md) · [Design and limits](docs/rfcs/life-copilot-v5-rfc.md)
 
 ## Design Philosophy
 
@@ -27,7 +35,7 @@ Life Copilot is Henry's local personal operating system. It is not a task app, a
 | Diary & Memory | `journal/` | Private, git-ignored: daily notes, AI traces, timelines, WeChat exports, `memory.md`, `people/` / `books/` / `topics/`, `disconfirmation/`, `paintings/`, `closing-greetings.md` |
 | Buffers & Library | `inbox/`, `seeds/`, `resources/` | Capture buffer (`inbox/`), parked ideas (`seeds/`), and topical reference shelves (`resources/`) |
 | Structural CLI | [scripts/copilot.py](scripts/copilot.py) | Deterministic archiving, transactional writebacks, audits, and L0/L1 rule promotion |
-| Local Semantic Recall | [tools/recall/recall.py](tools/recall/recall.py) | Local vector search over diaries and traces; hits locate originals, never replace them |
+| Local Semantic Recall | [tools/recall/recall.py](tools/recall/recall.py) | Local recall across diaries, traces, WeChat and reviewed images, with links back to evidence |
 | Calendar & Reminders | [tools/apple-eventkit/](tools/apple-eventkit/) | `eventkit-ctl` CLI + `schedule-snapshot.json` (30-day schedule & open-reminders mirror shared across Mac and Kai) |
 | Web Chat Archiver | [tools/web-chat-archiver/](tools/web-chat-archiver/) | Chrome extension syncing web AI chats into daily traces |
 
@@ -111,7 +119,7 @@ python3 scripts/copilot.py sort-flush-log --dry-run
 
 ---
 
-## 4. Memory & On-Demand Knowledge (v4.10)
+## 4. Memory & Daily Recall
 
 Memory is split so standing context stays within a single read budget (24 KB) while long-horizon knowledge never silently expires:
 
@@ -121,7 +129,9 @@ Memory is split so standing context stays within a single read budget (24 KB) wh
 - **Unified alias-driven pages (`people / books / topics`)**: `journal/people/` (with a compact light roster in `00-index.md` and append-only `*-trail.md`), `journal/books/`, and `journal/topics/` (registering standing `journal/*.md` and `resources/health-data/**` files in `00-index.md` without moving them). Mentioned pages are auto-surfaced by `writeback-ai-day` and `check-read-budget`.
 - **Aging alerts instead of blind cron sweeps**: `audit-memory-aging` flags >30-day Active entries, lingering graduated pointers, or >24 KB Active size for Sunday four-way triage (`archive-active` / graduate to page / `promote-stable` / `promote-canonical`).
 - **Disconfirmation sheets (`journal/disconfirmation/`)**: low-frequency pre-committed falsification records for major cross-month judgments (created only with Henry's confirmation; rules in `journal/disconfirmation/00-readme.md`).
-- **Local semantic recall**: `python3 tools/recall/recall.py search` searches diaries and traces locally; hits locate originals, which are then read across event boundaries before citing.
+- **Daily retrieval** runs before drafting. The first search uses the configured default, checks the target date and includes both languages. Read the original records across event boundaries before citing them.
+- **Local configuration** controls which features are active. Run `python3 tools/recall/recall.py status` to check the backend and supplemental profile. A fresh checkout defaults to Harrier and does not include private indexes, model weights, or the Mac's scheduled jobs.
+- **Rollback** with `--engine qwen` for one search on a provisioned 4B installation. Remove the optional `pilot` field in the local profile for persistent 4B-only retrieval. Neither action requires rebuilding vectors.
 
 ---
 
@@ -167,10 +177,10 @@ Quant helpers remain available when explicitly working in Quant Mode (`quant-mis
 ```bash
 git status --short
 python3 -m py_compile scripts/copilot.py tools/recall/recall.py
-python3 -m unittest discover -s tests -p "test*.py"
+python3 -m pytest -q tests
 git diff --check
 ```
 
 ---
 
-*Last updated: 2026-12-19*
+*Last updated: 2026-12-20*

@@ -385,7 +385,48 @@ def qwen_backend():
     return qwen_recall
 
 
+PILOT_DIR = PROFILE.parent / "pilot-v5"
+
+
+def pilot_enabled():
+    try:
+        cfg = json.loads(PROFILE.read_text())
+        return cfg.get("root") == str(ROOT) and cfg.get("engine") == "qwen" and cfg.get("pilot") == "v5"
+    except (OSError, ValueError):
+        return False
+
+
+def pilot_backend():
+    if __package__:
+        from . import recall_pilot
+    else:
+        import recall_pilot
+    return recall_pilot
+
+
+@contextmanager
+def foreground():
+    # Shared by foreground requests. The optional image builder takes the exclusive lock.
+    if not PILOT_DIR.is_dir():
+        yield
+        return
+    try:
+        handle = (PILOT_DIR / "foreground.lock").open("a")
+    except OSError:
+        yield
+        return
+    with handle:
+        fcntl.flock(handle, fcntl.LOCK_SH)
+        yield
+
+
 def search(queries, k=10, before=None, kinds=None, no_update=False, engine=None):
+    with foreground():
+        return _search(queries, k, before, kinds, no_update, engine)
+
+
+def _search(queries, k, before, kinds, no_update, engine):
+    pilot = engine is None and not kinds and pilot_enabled()
     engine = engine or default_engine()
     if engine not in ENGINES or k < 1:
         raise ValueError("invalid engine or result count")
@@ -394,7 +435,13 @@ def search(queries, k=10, before=None, kinds=None, no_update=False, engine=None)
         if not no_update:
             update_index(verbose=False)
             backend.refresh(sys.modules[__name__])
-        return backend.search(sys.modules[__name__], queries, k, before, kinds, engine)
+        results = backend.search(sys.modules[__name__], queries, k, before, kinds, engine)
+        if pilot:
+            try:
+                return pilot_backend().supplement(sys.modules[__name__], backend, results, k, before, PILOT_DIR)
+            except Exception as error:
+                print("Supplement unavailable, using original hits:", type(error).__name__, file=sys.stderr)
+        return results
     if not no_update:
         update_index(verbose=True)
     chunks, emb, _ = load_index()
@@ -438,6 +485,8 @@ def print_results(results):
                     where += f"  {hit['asset']}"
             print(f"{rank:>2}  {hit['score']:.3f}  {hit['date'] or '----------'}  {KIND_LABELS.get(hit['kind'], hit['kind']):<4}  {where}")
             print(f"    {snippet}")
+        if block.get("pilot"):
+            pilot_backend().display(block)
     print("\n命中只定位：当天回望读日记，当时交流读对应 trace 的双方连续对话；按事件边界展开，截断就续读。方法见 tools/recall/00-readme.md。")
 
 
@@ -463,9 +512,10 @@ def main():
         from huggingface_hub import snapshot_download
         print(snapshot_download(MODEL_ID))
     elif args.cmd == "index":
-        update_index(full=args.full)
-        if (args.engine or default_engine()) != "harrier":
-            qwen_backend().refresh(sys.modules[__name__])
+        with foreground():
+            update_index(full=args.full)
+            if (args.engine or default_engine()) != "harrier":
+                qwen_backend().refresh(sys.modules[__name__])
     elif args.cmd == "search":
         kinds = set(args.kinds.split(",")) if args.kinds else None
         results = search(args.queries, k=args.k, before=args.before, kinds=kinds, no_update=args.no_update, engine=args.engine)
@@ -474,7 +524,8 @@ def main():
         else:
             print_results(results)
     elif (args.engine or default_engine()) != "harrier":
-        print(json.dumps(dict(qwen_backend().status(), engine=args.engine or default_engine()), indent=1))
+        print(json.dumps(dict(qwen_backend().status(), engine=args.engine or default_engine(),
+                              pilot="v5" if not args.engine and pilot_enabled() else None), indent=1))
     else:
         chunks, emb, manifest = load_index()
         kinds = {}

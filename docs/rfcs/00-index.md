@@ -13,6 +13,7 @@ Design records for Life Copilot. The rules an agent follows live in `AGENTS.md` 
 | [[life-copilot-v4.9-rfc]] | in progress: code, entry file and sync job landed 2026-10-10, observing until 2026-10-17 | Kai becomes an entrance with no rules or memory of its own; traces are refreshed during the day and the mirror is pushed within a minute of a change |
 | [[life-copilot-v4.10-rfc]] | implemented 2026-11-30 | Unified `people / books / topics` alias-driven on-demand layer, light people roster, script-enforced memory aging audit, and Sunday four-way memory triage replacing blind monthly `compact-memory` sweeps |
 | [[life-copilot-v4.11-rfc]] | implemented 2026-12-19 | Direct Board and Inbox maintenance with recoverable board edits and newest-first filing history |
+| [[life-copilot-v5-rfc]] | implemented 2026-12-20 | Daily bilingual recall with optional local WeChat context, reviewed image tags and a reversible 4B profile |
 | [[zshs-internship-agent-archive-rfc]] | implemented 2026-11-17 | Optional zshs Codex / Claude Code / CatPaw records join From Kai; the internship period can be backfilled into one corpus |
 | [[source-registry-rfc]] | proposed 2026-11-17 | One source registry, structured source results and one trace parser; removes the ten-place source registration and the preview/status drift |
 

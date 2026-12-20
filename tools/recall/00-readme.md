@@ -2,6 +2,27 @@
 
 在已启用 4B 的 Mac 上，默认用 Qwen3-Embedding-4B 找出前 24 段，再由 Qwen3-Reranker-0.6B 重排。最终顺序按重排名次占 75%、向量名次占 25% 计算。查询和增量索引全程本地运行。其他没有本机配置的设备沿用 Harrier。
 
+## v5 日记检索
+
+每次完整日记分析先用当天的具体线索做一次中英文检索。首轮沿用本机默认配置。以下示例中的日期为包含当天的上界。
+
+```bash
+python3 tools/recall/recall.py status
+python3 tools/recall/recall.py search --before 2026-01-01 --json "雨天的车站照片" "station photo on a rainy day" 2>/dev/null
+```
+
+- 原始排名保留在 `hits`。开启 v5 后还要查看 `pilot.cards`。含汉字的查询增加混合检索，其他查询沿用原排名。已确认的人物可附带跨日期线索。`adjacent` 是相邻消息，`possible_reply` 是待核实的延迟回复。以原件中的时间、发言人和消息 ID 为准。
+- 找图时明确写“照片”“截图”等。查看 `pilot.images` 后按 `asset` 核对原图。场景索引仅覆盖已审核材料。高频检索、相邻发言和图片标签都不能证明人物关系。
+- 指定 `--engine` 或 `--kinds` 会绕过补充检索，适合第二轮核查。缺少 `pilot` 时检查状态和标准错误，仍可使用 `hits`。
+- 配置保存在 `~/.local/share/life-recall-4b/profile.json`。已有本地 4B 索引、权重和 OCR 缓存时，`root` 须匹配库的绝对路径，`engine` 设为 `qwen`，`pilot` 设为 `v5`。同目录的 `pilot-v5/scope.json` 保存私有身份范围，`pilot-v5/scenes.npz` 保存已审核场景向量。Git 不分发这些文件。仅修改配置不能创建索引。
+- 单次回退加 `--engine qwen`。持续回退删除配置中的 `pilot` 字段并保留 `engine` 和 `root`。保留原有数据便于恢复。未配置的设备默认走 Harrier。
+
+离线回归测试使用合成数据，无需加载模型。
+
+```bash
+python3 -m pytest -q tests/test_recall.py tests/test_qwen_recall.py tests/test_recall_pilot.py
+```
+
 ## 怎么用
 
 - 查看实际引擎和分来源条数可运行 `python3 tools/recall/recall.py status`。
