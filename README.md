@@ -12,7 +12,9 @@ Every full diary analysis now starts its historical review with a pair of local 
 
 On a Mac configured for v5, the original results remain available alongside additional leads from keyword and vector search, confirmed WeChat aliases, conversation context and reviewed image tags. A delayed reply can point back to a photo question. The reader checks the original conversation and image before citing either.
 
-[Local recall guide](tools/recall/00-readme.md) · [Design and limits](docs/rfcs/life-copilot-v5-rfc.md)
+**Kai V5 on Windows (WSL2)** can search the last verified snapshot while the Mac sleeps. The Mac publishes existing document vectors and reviewed image tags. Kai runs Qwen3-Embedding-4B and Qwen3-Reranker-0.6B locally for each query, alongside OpenClaw’s original `memory_search`. New Mac material waits for the next sync. The chat provider may still need a network connection.
+
+[Local recall guide](tools/recall/00-readme.md) · [Kai deployment, verification and rollback](tools/kai-v5/00-readme.md) · [Design and limits](docs/rfcs/life-copilot-v5-rfc.md)
 
 ## Design Philosophy
 
@@ -36,6 +38,7 @@ On a Mac configured for v5, the original results remain available alongside addi
 | Buffers & Library | `inbox/`, `seeds/`, `resources/` | Capture buffer (`inbox/`), parked ideas (`seeds/`), and topical reference shelves (`resources/`) |
 | Structural CLI | [scripts/copilot.py](scripts/copilot.py) | Deterministic archiving, transactional writebacks, audits, and L0/L1 rule promotion |
 | Local Semantic Recall | [tools/recall/recall.py](tools/recall/recall.py) | Local recall across diaries, traces, WeChat and reviewed images, with links back to evidence |
+| Kai V5 | [tools/kai-v5/](tools/kai-v5/) | Optional Mac relay, read-only WSL retrieval service, image lookup and verified attachment recovery |
 | Calendar & Reminders | [tools/apple-eventkit/](tools/apple-eventkit/) | `eventkit-ctl` CLI + `schedule-snapshot.json` (30-day schedule & open-reminders mirror shared across Mac and Kai) |
 | Web Chat Archiver | [tools/web-chat-archiver/](tools/web-chat-archiver/) | Chrome extension syncing web AI chats into daily traces |
 

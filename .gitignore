@@ -63,3 +63,17 @@ tools/apple-eventkit/schedule-snapshot.json
 
 # Generated artifacts (reviews, replays, image renders); may contain private material
 output/
+
+# Kai V5 runs outside the checkout. Only release sources belong here.
+tools/kai-v5/*
+!tools/kai-v5/00-readme.md
+!tools/kai-v5/cli.py
+!tools/kai-v5/daemon.py
+!tools/kai-v5/native.py
+!tools/kai-v5/publish.py
+!tools/kai-v5/relay.py
+!tools/kai-v5/relay.mjs
+!tools/kai-v5/runtime.py
+!tools/kai-v5/takeout.py
+!tools/kai-v5/kai-v5.service
+!tools/kai-v5/switch

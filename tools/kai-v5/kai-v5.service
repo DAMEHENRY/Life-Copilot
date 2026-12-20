@@ -1,0 +1,15 @@
+[Unit]
+Description=Kai local V5 retrieval (idle timeout)
+ConditionPathExists=%h/.local/share/kai-v5/enabled
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/kai-v5
+ExecStart=%h/miniconda3/bin/python -B %h/.local/share/kai-v5/daemon.py
+ExecStopPost=/usr/bin/rm -f %h/.local/share/kai-v5/recall.sock
+Environment=HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 KAI_MAX_GPU_LAYERS=15
+UMask=0077
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+Nice=5
+TimeoutStopSec=8
