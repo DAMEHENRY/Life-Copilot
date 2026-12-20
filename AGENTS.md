@@ -31,8 +31,8 @@
 | 概念 | 路径 |
 |---|---|
 | 日记 | `journal/YYYY/MM/YYYY-MM-DD.md` |
-| AI trace | `journal/ai-conversations/YYYY/MM/YYYY-MM-DD-{codex,claude-code,life-claude-renderer,openclaw,antigravity,deepseek-harness,opencode,claude-web,chatgpt-web,deepseek-web,gemini-web,zshs-codex,zshs-claude-code,zshs-catpaw}-trace.md`；`2025-05-22` 至 `2026-09-15` 的 `gemini-web` 为 2026-09-18 Google Takeout 历史导入（附件在 `journal/ai-conversations/gemini-web-takeout-2026-09-18/`，保留不动），新增网页版 Gemini 对话随 `writeback-ai-day` 归档；`zshs-*` 来自实习 Windows 主机（可选，只读拉取），整段历史回填存 `journal/ai-conversations/zshs-internship-<start>-to-<end>/`（`visible/` 为过滤后的可见记录，raw 原件留在 zshs，路径见 manifest） |
-| 微信导出 | 快捷指令收件原件 `journal/wechat-imports/`；按消息日期生成 `journal/wechat/YYYY/MM/YYYY-MM-DD-wechat.md`，附件在 `journal/wechat/assets/`。日记 `From WeChat` 只放索引，紧跟在 `From Kai` 后面，真人聊天不混进 `From Kai` 或 AI trace；设计见 [[wechat-share-import-rfc]] |
+| AI trace | `journal/ai-conversations/YYYY/MM/YYYY-MM-DD-{codex,claude-code,life-claude-renderer,openclaw,antigravity,deepseek-harness,opencode,claude-web,chatgpt-web,deepseek-web,gemini-web,zshs-codex,zshs-claude-code,zshs-catpaw}-trace.md`；历史 `gemini-web` 对话来自 Google Takeout，原件保存在远端，私有导入目录中的 `archive-index.json` 记录文件大小和哈希。本机 `~/.config/life-copilot/gemini-restore.json` 指定 SSH 别名 `host`、远端 ZIP 绝对路径 `archive` 和 `journal/ai-conversations/` 下的导入子目录名 `directory`。按需用 `python3 scripts/restore_gemini_attachment.py "文件名"` 取回并校验，新增网页版 Gemini 对话随 `writeback-ai-day` 归档；`zshs-*` 来自实习 Windows 主机（可选，只读拉取），整段历史回填存 `journal/ai-conversations/zshs-internship-<start>-to-<end>/`（`visible/` 为过滤后的可见记录，raw 原件留在 zshs，路径见 manifest） |
+| 微信导出 | 快捷指令临时收件及长期凭据 `journal/wechat-imports/`，已启用 `verified-catalog-v1` 的库由导入器验证归档后释放接收 ZIP 与解压副本，详见 [[wechat-attachment-retention]]；按消息日期生成 `journal/wechat/YYYY/MM/YYYY-MM-DD-wechat.md`，附件在 `journal/wechat/assets/`。日记 `From WeChat` 只放索引，紧跟在 `From Kai` 后面，真人聊天不混进 `From Kai` 或 AI trace；设计见 [[wechat-share-import-rfc]] |
 | 当日时间轴 | `journal/ai-conversations/YYYY/MM/YYYY-MM-DD-timeline.md`；派生，`writeback-ai-day` 每次从当天 trace 和日记正文里贴的微信记录重建：各会话和各段聊天按时间排在一条轴上，标出并行和空白。是索引不是证据，原话仍引 trace 和日记；空白只说明没有 AI 对话、日记里也没贴聊天。旧日期用 `day-timeline --date YYYY-MM-DD` 从已有 trace 生成 |
 | 热 / 冷记忆 | `journal/memory.md` / `journal/memory-archive.md` |
 | 人物页 | `journal/people/{slug}.md`；派生，不进 git，形状、轻档表与规则见 `journal/people/00-index.md`。一次读不完的页拆出同目录的轨迹 `{slug}-trail.md`：一天一节，只追加 |
@@ -114,7 +114,7 @@
   `python3 scripts/copilot.py check-read-budget [--date YYYY-MM-DD]`
 - 只导入微信收件（不运行日记分析）：
   `python3 scripts/copilot.py import-wechat [--dry-run]`
-  扫描收件，生成各消息日期的原文和附件索引，为已有日记添加 `From WeChat` 并重建对应时间轴；不创建历史日记、不改正文。重复收件按 ZIP 哈希跳过；参与者一致的重叠选区按消息内容与出现次数合并。没有可靠会话 ID，同一组参与者的不同群有混淆边界，原始 ZIP 始终保留。白天 `refresh-ai-day` 也接收微信，但仍不碰日记。
+  扫描收件，生成各消息日期的原文和附件索引，为已有日记添加 `From WeChat` 并重建对应时间轴；不创建历史日记、不改正文。重复收件按 ZIP 哈希跳过；参与者一致的重叠选区按消息内容与出现次数合并。没有可靠会话 ID，同一组参与者的不同群有混淆边界，默认保留接收 ZIP。仅在本地启用 `verified-catalog-v1` 且归档验证通过后清理接收 ZIP 及已核对的解压副本，聊天附件仍保留。白天 `refresh-ai-day` 也接收微信，但仍不碰日记。
 
 禁止 heredoc 作为 writeback input；先写临时文件，再传 `--input-file`。Capture 不授权 Diary Completion Contract。
 

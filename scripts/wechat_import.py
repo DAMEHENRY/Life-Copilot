@@ -1,7 +1,6 @@
 """Local WeChat share exports: preserve provenance, render daily human chats.
 
-No network access, OCR, inference, or diary prose generation. The ZIP is the
-authority; receiver receipts only locate it. Quoted chats stay inside the
+No network access, OCR, inference, or diary prose generation. A verified catalog and hashed assets can replace incoming ZIPs. Quoted chats stay inside the
 forwarding message and are never promoted to timeline events.
 """
 from __future__ import annotations
@@ -17,6 +16,11 @@ import re
 import tempfile
 from urllib.parse import quote
 import zipfile
+
+if __package__:
+    from . import wechat_retention as retention
+else:
+    import wechat_retention as retention
 
 MESSAGE = re.compile(r"(?m)^·(?P<sender>[^\n]+)\n(?P<stamp>\d{4}[-/]\d{1,2}[-/]\d{1,2} +\d{1,2}:\d{2})(?:\r?$)")
 IMAGE_SUFFIXES = {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.heic'}
@@ -119,7 +123,7 @@ def link(path, label):
     return f'[{label}]({quote(path, safe="/")})'
 
 
-def render_day(root, target, data):
+def render_day(root, target, data, *, managed=False, items=None):
     path = daily_path(root, target)
     relative = lambda p: os.path.relpath(root / p, path.parent)
     lines = ['---', f'date: {target.isoformat()}', 'source: wechat',
@@ -131,7 +135,14 @@ def render_day(root, target, data):
              '会话分组按本次导出出现的参与者推导，微信没有提供可靠会话 ID；同名参与者的不同群无法据此区分。', '',
              '## Sources', '']
     for export_id, source in sorted(data['exports'].items()):
-        lines += [f'- ZIP `{export_id}`：' + link(relative(source['archive']), '原始导出'),
+        if managed:
+            raw = Path(source['archive'])
+            receipt = next((parent / 'receipt.json' for parent in raw.parents
+                            if parent.parent == Path('journal/wechat-imports')), raw)
+            reference = link(relative(receipt), '导入凭据')
+        else:
+            reference = link(relative(source['archive']), '原始导出')
+        lines += [f'- ZIP `{export_id}`：' + reference,
                   f'  - TXT SHA-256：`{source["text_sha256"]}`']
     lines += ['', '## Messages', '']
     for message in data['messages']:
@@ -143,6 +154,8 @@ def render_day(root, target, data):
         for attachment in message['attachments']:
             href = link(relative(attachment['path']), attachment['name'])
             lines += ['', ('!' if attachment['image'] else '') + href]
+            for match in (items or {}).get(attachment['path'], {}).get('matches', []):
+                lines.append('关联资料 · ' + link(relative(match), '资料库内的相同文件'))
         if '[Photo]' in message['body'] and not message['attachments']:
             lines += ['', '附件缺失：导出保留了图片标记，但未找到对应文件。']
         lines.append('')
@@ -150,7 +163,7 @@ def render_day(root, target, data):
 
 
 def import_exports(root: Path, *, dry_run=False):
-    """Merge all receiver ZIPs; never consume, move, or rewrite the originals."""
+    """Keep originals unless this local vault explicitly enables verified retention."""
     root = Path(root).resolve()
     incoming = root / 'journal' / 'wechat-imports'
     if not incoming.exists():
@@ -167,6 +180,11 @@ def import_exports(root: Path, *, dry_run=False):
 def _import(root, output, incoming, *, dry_run):
     catalog_path = output / 'catalog.json'
     catalog = json.loads(catalog_path.read_text(encoding='utf-8')) if catalog_path.exists() else {'version': 1, 'exports': {}}
+    managed = (output / 'retention.json').is_file() and json.loads(
+        (output / 'retention.json').read_text()) == {'mode': 'verified-catalog-v1'}
+    show_receipts = managed or any(incoming.glob("*/imported.json"))
+    pending = defaultdict(list)
+    broken_proof = False
     new_exports = 0
     warnings = []
     for receipt in sorted(incoming.glob('*/receipt.json')):
@@ -174,18 +192,41 @@ def _import(root, output, incoming, *, dry_run):
             value = json.loads(receipt.read_text(encoding='utf-8'))
             for entry in value['files']:
                 archive = (receipt.parent / entry['saved_file']).resolve()
+                key = entry['sha256']
+                proof = receipt.with_name('imported.json')
+                if not archive.exists() and proof.is_file():
+                    source = catalog['exports'].get(key)
+                    try:
+                        valid = source is not None and json.loads(proof.read_text()).get(key) == retention.fingerprint(source)
+                    except (ValueError, OSError, AttributeError):
+                        valid = False
+                    if not valid:
+                        broken_proof = True
+                        raise ValueError('Missing or changed catalog for processed export')
+                    continue
                 if not archive.is_relative_to(receipt.parent.resolve()) or not archive.is_file():
                     raise ValueError('Receipt points outside its batch or file is missing')
                 actual_hash = digest(archive.read_bytes())
                 if actual_hash != entry['sha256']:
                     raise ValueError('ZIP hash differs from receiver receipt')
-                if actual_hash in catalog['exports']:
-                    continue
-                export_id, parsed = parse_zip(archive, root, store_assets=not dry_run)
-                catalog['exports'][export_id] = parsed
-                new_exports += 1
+                if actual_hash not in catalog['exports']:
+                    export_id, parsed = parse_zip(archive, root, store_assets=not dry_run)
+                    catalog['exports'][export_id] = parsed
+                    new_exports += 1
+                if managed and not dry_run:
+                    source = catalog['exports'][key]
+                    pending[receipt].append((key, source, retention.plan(root, receipt, entry, source, parse_zip)))
         except (OSError, ValueError, KeyError, zipfile.BadZipFile) as error:
             warnings.append(f'{receipt.relative_to(root)}: {error}')
+            pending.pop(receipt, None)
+    if broken_proof:
+        return {'days': [], 'written': [], 'new_exports': 0, 'warnings': warnings}
+    items = {}
+    if show_receipts and not dry_run:
+        try:
+            items = retention.inventory(root, catalog)
+        except (OSError, ValueError) as error:
+            return {'days': [], 'written': [], 'new_exports': 0, 'warnings': [str(error)]}
     by_day = defaultdict(dict)
     sources_by_day = defaultdict(dict)
     # Insertion order retains equal-minute message order in each source.
@@ -203,12 +244,25 @@ def _import(root, output, incoming, *, dry_run):
                 'exports': sources_by_day[day]}
         if not dry_run:
             for path, text in [(daily_path(root, target, 'json'), json_text(data)),
-                               (daily_path(root, target), render_day(root, target, data))]:
+                               (daily_path(root, target), render_day(root, target, data, managed=show_receipts, items=items))]:
                 if changed_write(path, text):
                     written.append(str(path))
     # Save the catalog last, so an interrupted run can reconstruct projections.
     if not dry_run:
         changed_write(catalog_path, json_text(catalog))
+        if managed:
+            changed_write(output / 'attachment-index.json', json_text(items))
+            changed_write(output / 'attachment-review.md', retention.review(items))
+            retention.require(json.loads(catalog_path.read_text()) == catalog, 'Catalog readback failed')
+            for day, messages in by_day.items():
+                actual = read_day(root, date.fromisoformat(day))
+                retention.require(actual['messages'] == sorted(messages.values(), key=lambda m: (m['at'], m['chat'])),
+                                  'Daily projection readback failed')
+            for receipt, prepared in pending.items():
+                try:
+                    retention.consume(receipt, prepared, changed_write)
+                except (OSError, ValueError) as error:
+                    warnings.append(f'{receipt.relative_to(root)}: {error}')
     return {'days': sorted(by_day), 'written': written, 'new_exports': new_exports, 'warnings': warnings}
 
 
