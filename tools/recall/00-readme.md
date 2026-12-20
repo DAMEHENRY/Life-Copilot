@@ -1,27 +1,17 @@
 # Life 本地语义检索
 
-在这台 Mac 上给日记和 AI 对话记录建向量索引，按意思而不是关键词找过去的事。模型是 `microsoft/harrier-oss-v1-0.6b`，检索和索引计算全程本地运行，也不会联网检查模型更新。
+在已启用 4B 的 Mac 上，默认用 Qwen3-Embedding-4B 找出前 24 段，再由 Qwen3-Reranker-0.6B 重排。最终顺序按重排名次占 75%、向量名次占 25% 计算。查询和增量索引全程本地运行。其他没有本机配置的设备沿用 Harrier。
 
 ## 怎么用
 
-- 首次使用或缓存缺文件时，在可联网的环境运行 `python3 tools/recall/recall.py download-model`，从 Hugging Face 下载模型（约 1.1GB）；已有完整缓存则不需要。
-- 搜索：`python3 tools/recall/recall.py search "在图书馆复习到很晚的那天" "stayed late studying in the library" 2>/dev/null`（抑制模型加载进度；退出失败时另查错误，不把失败当成零命中）。
-- 每次搜索前会自动把新增或改过的文件补进索引，平时几秒钟；没有后台定时任务。
-- 分析某一天时只看那天及以前的内容，避免用后来的内容解释当时：加 `--before YYYY-MM-DD`。
-- 只看手写原文：加 `--kinds handwritten`。
-- 手动全量重建：`python3 tools/recall/recall.py index --full`；看索引状态：`python3 tools/recall/recall.py status`。
-
-## 加载与等待
-
-- 普通搜索只加载本机缓存；缓存缺失会直接提示下载命令，不会在后台反复尝试联网。
-- 加载时会显示使用 CPU 还是 MPS，以及模型就绪所用时间；受限运行环境可能只能使用 CPU。
-- 另一个检索正在更新索引时，会显示等待提示，最多等 30 秒后退出；稍后重试即可。若明确接受尚未更新的内容，可以用 `search --no-update` 搜索已经保存的索引。
-
-## 怎么搜更准
-
-- 用当时发生的具体细节去搜（在哪、和谁、做了什么），不要只用现在给这件事起的名字。
-- 中文、英文各搜一次，日记两种语言都有。一次调用可以传多个查询。
-- 结果只是候选，命中后按下面的方法选择原件并展开，引用前读原文。
+- 查看实际引擎和分来源条数可运行 `python3 tools/recall/recall.py status`。
+- 搜索可运行 `python3 tools/recall/recall.py search "在图书馆复习到很晚的那天" "stayed late studying in the library" 2>/dev/null`。若退出失败，去掉重定向排查错误。
+- `--before YYYY-MM-DD` 在召回前过滤，含截止日，排除缺少日期的派生页。
+- `--kinds handwritten` 只看手写标签。查聊天或截图可加 `--kinds wechat,ocr`。多来源可用英文逗号连接。
+- `--engine qwen` 为向量加重排，`--engine hybrid` 额外合并关键词候选并限制单一来源占比，`--engine bm25` 只查关键词。后两种用于对照。JSON 中的 score 用于同一问题内排序，不表示正确概率。
+- `--engine harrier` 直接使用旧版日记和对话索引。默认配置在本机 `~/.local/share/life-recall-4b/profile.json`，只对匹配的库路径生效。持久回退可将其中的 engine 改为 harrier，恢复可改回 qwen。
+- 搜索前默认检查增量。加 `--no-update` 只读上次成功发布的快照。`python3 tools/recall/recall.py index` 主动刷新，`--full` 重建基础切块及 Harrier 向量，4B 仍按内容哈希复用同版本向量。
+- `download-model` 仅用于 Harrier。本机的 4B 与重排模型复用 `~/.local/share/life-recall-lab/` 中已有权重，OCR 缓存由原有夜间任务补充。正式 4B 数据库单独存放在 `~/.local/share/life-recall-4b/index.sqlite`。保留这两处本机目录，避免影响检索。
 
 ## 命中后读取原件
 
@@ -36,6 +26,7 @@ Kai 使用的是 OpenClaw 的 `memory_search` 定位、`memory_get(path/from/lin
 
 ## 索引了什么
 
-- `journal/YYYY/MM/` 下的日记，和 `journal/ai-conversations/` 下的对话记录；不含记忆文件、resources、archives。
-- 每一块标了来源：手写、转写（带「对话转写」标注的段落）、分析（Copilot 写的段落）、对话记录。
-- `data/` 里是切块原文和向量，属于私密内容，已写进 `.gitignore`；工具代码和这篇说明会进 git。
+- 基础库包括日记、转写、Copilot 回应和 AI 对话正文。日记手写标签也可能包含引文。时间轴不重复建索引。
+- 本机 4B 库还覆盖整理后的微信、已有 OCR 文字、热冷记忆、人物、书籍和专题页。没有对全部照片做视觉理解。派生页用于定位，结论回原件核实。
+- 微信和 OCR 命中的行号定位到 JSON 中的消息 ID。按 key 核实参与者、消息上下文及转发边界，按 asset 查看图片。OCR 可能有误，聊天日期也不一定是拍摄日期。
+- 基础库的 data 目录、用户目录下的向量、缓存和查询结果均属私密数据，不纳入版本库。

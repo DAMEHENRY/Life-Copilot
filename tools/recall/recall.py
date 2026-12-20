@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local semantic recall over the Life journal: diaries and AI conversation traces.
+"""Local semantic recall over the Life journal with an optional 4B backend.
 
 Usage:
   python3 tools/recall/recall.py index [--full]
@@ -8,7 +8,7 @@ Usage:
   python3 tools/recall/recall.py status
   python3 tools/recall/recall.py download-model
 
-Search updates the index for new or changed files first, so there is no background job.
+Search refreshes sources unless --no-update is set. OCR is collected separately.
 Results are candidates only: open the original file at the listed lines before citing it.
 """
 import argparse
@@ -362,7 +362,39 @@ def merge_hits(order, scores, chunks, k):
     return merged
 
 
-def search(queries, k=10, before=None, kinds=None, no_update=False):
+PROFILE = Path.home() / ".local/share/life-recall-4b/profile.json"
+ENGINES = ("harrier", "qwen", "hybrid", "bm25")
+KIND_LABELS.update(wechat="微信", ocr="图片文字", derived="派生资料")
+
+
+def default_engine():
+    if PROFILE.is_file():
+        config = json.loads(PROFILE.read_text())
+        if config["root"] == str(ROOT):
+            if config["engine"] not in ENGINES:
+                raise ValueError("unknown recall profile")
+            return config["engine"]
+    return "harrier"
+
+
+def qwen_backend():
+    if __package__:
+        from . import qwen_recall
+    else:
+        import qwen_recall
+    return qwen_recall
+
+
+def search(queries, k=10, before=None, kinds=None, no_update=False, engine=None):
+    engine = engine or default_engine()
+    if engine not in ENGINES or k < 1:
+        raise ValueError("invalid engine or result count")
+    if engine != "harrier":
+        backend = qwen_backend()
+        if not no_update:
+            update_index(verbose=False)
+            backend.refresh(sys.modules[__name__])
+        return backend.search(sys.modules[__name__], queries, k, before, kinds, engine)
     if not no_update:
         update_index(verbose=True)
     chunks, emb, _ = load_index()
@@ -397,7 +429,13 @@ def print_results(results):
         print(f"\n查询：{block['query']}")
         for rank, hit in enumerate(block["hits"], 1):
             snippet = re.sub(r"\s+", " ", hit["text"])[:90]
-            where = f"{hit['path']}:{hit['line_start']}-{hit['line_end']}"
+            where = hit["path"]
+            if hit.get("line_start") and hit.get("line_end"):
+                where += f":{hit['line_start']}-{hit['line_end']}"
+            if hit["kind"] in ("wechat", "ocr"):
+                where += f"  id={hit['key']}"
+                if hit.get("asset"):
+                    where += f"  {hit['asset']}"
             print(f"{rank:>2}  {hit['score']:.3f}  {hit['date'] or '----------'}  {KIND_LABELS.get(hit['kind'], hit['kind']):<4}  {where}")
             print(f"    {snippet}")
     print("\n命中只定位：当天回望读日记，当时交流读对应 trace 的双方连续对话；按事件边界展开，截断就续读。方法见 tools/recall/00-readme.md。")
@@ -407,15 +445,17 @@ def main():
     parser = argparse.ArgumentParser(description="Local semantic recall over the Life journal.")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_index = sub.add_parser("index", help="build or incrementally update the index")
-    p_index.add_argument("--full", action="store_true", help="re-embed everything from scratch")
+    p_index.add_argument("--full", action="store_true", help="rebuild the base chunks and Harrier vectors, reuse verified 4B text hashes")
     p_search = sub.add_parser("search", help="search with one or more queries")
     p_search.add_argument("queries", nargs="+")
     p_search.add_argument("-k", type=int, default=10)
     p_search.add_argument("--before", help="only passages dated on or before YYYY-MM-DD")
-    p_search.add_argument("--kinds", help="comma list: handwritten,transcribed,copilot,trace,other")
+    p_search.add_argument("--kinds", help="comma list: handwritten,transcribed,copilot,trace,other,wechat,ocr,derived")
     p_search.add_argument("--json", action="store_true")
     p_search.add_argument("--no-update", action="store_true", help="skip the incremental update")
-    sub.add_parser("status", help="show index size and freshness")
+    p_status = sub.add_parser("status", help="show index size and freshness")
+    for cmd in (p_search, p_status, p_index):
+        cmd.add_argument("--engine", choices=ENGINES, help="override this Mac's local recall profile")
     sub.add_parser("download-model", help="download model files (requires network; searches stay offline)")
     args = parser.parse_args()
 
@@ -424,13 +464,17 @@ def main():
         print(snapshot_download(MODEL_ID))
     elif args.cmd == "index":
         update_index(full=args.full)
+        if (args.engine or default_engine()) != "harrier":
+            qwen_backend().refresh(sys.modules[__name__])
     elif args.cmd == "search":
         kinds = set(args.kinds.split(",")) if args.kinds else None
-        results = search(args.queries, k=args.k, before=args.before, kinds=kinds, no_update=args.no_update)
+        results = search(args.queries, k=args.k, before=args.before, kinds=kinds, no_update=args.no_update, engine=args.engine)
         if args.json:
             print(json.dumps(results, ensure_ascii=False, indent=1))
         else:
             print_results(results)
+    elif (args.engine or default_engine()) != "harrier":
+        print(json.dumps(dict(qwen_backend().status(), engine=args.engine or default_engine()), indent=1))
     else:
         chunks, emb, manifest = load_index()
         kinds = {}
