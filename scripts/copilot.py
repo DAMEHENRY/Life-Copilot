@@ -678,8 +678,17 @@ def parse_date_or_today(value: Optional[str]) -> date:
 
 def is_bedtime_close_prompt(prompt: str) -> bool:
     """Conservatively recognize a direct request for the one-line bedtime close."""
-    text = re.sub(r"\s+", " ", prompt or "").strip().lower()
-    if not text or not re.search(r"晚安|good[\s-]*night", text, re.IGNORECASE):
+    text = (prompt or "").strip()
+    # A form reply includes the application's own question. Neither that question
+    # nor quoted selections in a review are standalone commands.
+    if text.startswith("<send_user_message_question_reply>"):
+        return False
+    if text.startswith("# Response annotations:"):
+        text = text.partition("</response-annotations>")[2].partition("## My request:")[2]
+    text = re.sub(r"\s+", " ", text).strip().lower()
+    if not text or not re.search(r"晚安|good[\s-]*night", text):
+        return False
+    if any(mark in text for mark in '>“”「」『』"‘’`'):
         return False
     meta_cues = (
         "晚安功能",
@@ -697,19 +706,38 @@ def is_bedtime_close_prompt(prompt: str) -> bool:
     )
     if any(cue in text for cue in meta_cues):
         return False
-    chinese_request = re.search(
-        r"(请|麻烦|帮我|给我|和我|向我|能不能|可不可以|可以|用|来)"
-        r".{0,45}(一句|一条|句话|话|方式|有趣|出乎意料)?.{0,35}晚安",
-        text,
+    if "晚安" not in text:
+        return bool(re.fullmatch(
+            r"(?:(?:can|could|will|would) you )?(?:please )?"
+            r"(?:say |(?:wish|tell|give|send) me )?good[ -]?night(?: to me)?"
+            r"(?: in (?:one|a single) (?:\w+ ){0,5}(?:sentence|line))?(?:,? please)?[.!?]*",
+            text,
+        ))
+    # A bare farewell must stand on its own, not end someone else's sentence.
+    if re.fullmatch(
+        r"(?:那么|那|现在|今天|今晚|就|请|该睡了|睡觉了|睡啦|睡了|好啦|好了|嗯|吧|呀|啦|[，。！!, ])*"
+        r"晚安(?:吧|啦|呀|了)?[。！!.]*", text,
+    ):
+        return True
+    # Match a request clause, not an arbitrary occurrence of “说…晚安”.
+    # Allow a previous task and a trailing style preference in the same turn.
+    if re.search(r"(?:说|写|问|发|回复|翻译|比如|例如|引用|测试)[，,]", text):
+        return False
+    request = re.compile(
+        r"(?:那就|那|现在|今天|今晚|最后|再|就){0,3}"
+        r"(?:麻烦你?|请你?|你?(?:能不能|能|可不可以|可以)|帮我)?"
+        r"(?:换(?:个|一个)晚安方式|"
+        r"(?:(?:用|有)(?:最后)?一(?:句|条|个)[\u4e00-\u9fff]{0,24}?(?:话|句子|方式)"
+        r"|用[\u4e00-\u9fff]{1,4}(?=(?:给|和|跟)我晚安))?"
+        r"(?:(?:跟|和|向|对|给)我(?:说|道|祝|来|送上?)?|说|道|祝|来|换|送)"
+        r"(?:(?:一?[句条个]|一?声)(?:话|[\u4e00-\u9fff]{1,20}的)?)?"
+        r"晚安)(?:吧|呀|啦|了|哦|好吗|好不好|可以吗|吗)?"
     )
-    chinese_say = re.search(r"(跟|和|向)?我?.{0,8}(说|道|祝).{0,12}晚安", text)
-    chinese_short = re.fullmatch(r"(那|那么|现在|今天|今晚|就|请|该睡了|睡觉了|睡啦|睡了|好啦|好了|嗯|吧|呀|啦|，|。|！|!|\s)*晚安(吧|啦|呀|了|。|！|!)?", text)
-    english_request = re.search(
-        r"\b(say|wish|tell|give|send).{0,40}\bgood[\s-]*night\b",
-        text,
-        re.IGNORECASE,
+    clauses = re.split(r"[，,。！？!?；;]|然后|(?:执行完|更新完|结束|完成)了?之后", text)
+    return any(
+        request.fullmatch(clause.strip()) for clause in clauses
+        if "晚安" in clause and not re.search(r"(?<!特)别|不必|不要|不用|取消|测试|翻译|修复", clause)
     )
-    return bool(chinese_request or chinese_say or chinese_short or english_request)
 
 
 def journal_path_for_date(d: date) -> Path:

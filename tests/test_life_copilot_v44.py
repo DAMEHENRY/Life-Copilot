@@ -264,6 +264,52 @@ Some thoughts.
 
 
 class TestBedtimeRecognition(unittest.TestCase):
+    def test_direct_requests_with_context_and_qualifiers(self):
+        for prompt in (
+            "给我一句晚安",
+            "再来一个温柔一点的晚安",
+            "换一条幽默的晚安",
+            "换一个晚安方式，这次简短些",
+            "完成之后用最后一句话跟我晚安",
+            "给我一句有创意的晚安吧",
+            "能跟我说声晚安吗？",
+            "用英文给我晚安吧",
+            "请用一句特别的话和我晚安",
+            "# Response annotations:\n<response-annotations>[]</response-annotations>\n"
+            "## My request:\n请跟我说一句晚安。",
+            "今晚请跟我道声晚安吧。",
+            "把手头的事做完，然后用一句话和我晚安",
+            "先记下这个想法，最后用一句有意思的话给我晚安，有趣一点",
+            "能不能用一句话跟我说晚安？",
+            "Say good night to me, please.",
+            "Please wish me goodnight!",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertTrue(copilot.is_bedtime_close_prompt(prompt))
+
+    def test_only_direct_requests_can_close(self):
+        for prompt in (
+            "她跟我说了句「晚安」，我该怎么回？",
+            "同事说：晚安。",
+            "请翻译这句话：他对我说了晚安。",
+            "我在研究「请用一句话给我晚安」这个指令的写法",
+            "给我讲讲怎么取消晚安提醒",
+            "别跟我说晚安，我还不睡",
+            "请不要给我说晚安",
+            "请用英文翻译给我晚安",
+            "请用一句话给我晚安这个说法自然吗？",
+            "她跟我说晚安，我还没回。",
+            "她说，给我说一句晚安吧。",
+            "“请跟我说晚安。”",
+            "> 跟我说一句晚安吧\n\n这是引用。",
+            "有人发了这样一段：\n```\n请给我一句晚安\n```",
+            "How do I say good night to a friend?",
+            "He said 'tell me good night'.",
+            "Don't tell me good night.",
+        ):
+            with self.subTest(prompt=prompt):
+                self.assertFalse(copilot.is_bedtime_close_prompt(prompt))
+
     def test_direct_equivalent_requests_trigger(self):
         prompts = [
             "请用一句有趣且出乎意料的话给我晚安",

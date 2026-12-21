@@ -85,6 +85,35 @@ class TestBedtimeHookFlow(unittest.TestCase):
         self.assertEqual(json.loads(stdout.getvalue()), {})
         self.assertFalse(self.marker.exists())
 
+    def test_question_reply_and_quoted_text_do_not_open_a_close(self):
+        reply = json.dumps([{
+            "question": "示例：请跟我说晚安。要调整规则吗？",
+            "answer": "修复晚安误触发，加回归测试",
+        }], ensure_ascii=False)
+        for prompt in (
+            f"<send_user_message_question_reply>\n{reply}\n</send_user_message_question_reply>",
+            "# Response annotations:\n<response-annotations>\n请跟我说晚安。\n"
+            "</response-annotations>\n\n## My request:\n这里的规则需要修改。",
+            "朋友和我说了句晚安，我该怎么回？",
+        ):
+            with self.subTest(prompt=prompt):
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    hook.user_prompt_submit({
+                        "session_id": "session-1", "turn_id": "turn-1", "prompt": prompt,
+                    })
+                self.assertEqual(json.loads(stdout.getvalue()), {})
+                self.assertFalse(self.marker.exists())
+
+    def test_stale_false_positive_cannot_finalize(self):
+        self.marker.write_text(json.dumps({"prompt": "帮我翻译一下她说的晚安"}), encoding="utf-8")
+        stdout = io.StringIO()
+        with patch.object(hook.subprocess, "run") as run, contextlib.redirect_stdout(stdout):
+            hook.stop({"session_id": "session-1", "turn_id": "turn-1"})
+        self.assertEqual(json.loads(stdout.getvalue()), {})
+        run.assert_not_called()
+        self.assertFalse(self.marker.exists())
+
     def test_stop_finalizes_and_cleans_marker(self):
         self.marker.write_text(json.dumps({
             "session_id": "session-1",

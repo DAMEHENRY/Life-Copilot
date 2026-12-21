@@ -69,6 +69,11 @@ def stop(payload: dict) -> None:
         return
     try:
         original = json.loads(marker.read_text(encoding="utf-8"))
+        # A marker may have been created by an older, broader submit hook.
+        if not is_bedtime_close_prompt(str(original.get("prompt") or "")):
+            marker.unlink(missing_ok=True)
+            print("{}")
+            return
         merged = {**original, **payload}
         merged["prompt"] = original.get("prompt", "")
         merged["date"] = (
